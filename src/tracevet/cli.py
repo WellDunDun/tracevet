@@ -1,0 +1,195 @@
+"""CLI entrypoint for `tracevet` (`lint`, `scrub`, `qualify`, `ingest`, `compile`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import __version__
+from .compiler import compile_from_traces
+from .ingest import ingest_local_traces
+from .linter import lint_dataset
+from .qualifier import (
+    build_adversarial_challenge_briefs,
+    load_control_suite,
+    load_predictions,
+    qualify_verifier,
+    run_command_verifier,
+)
+from .reporters import render_lint_terminal, render_qualify_terminal
+from .scrubber import scrub_dataset
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="tracevet",
+        description="Zero-dependency pre-flight trace linter, scrubber, harness ingester, and verifier qualification CLI.",
+    )
+    p.add_argument("--version", action="version", version=f"tracevet {__version__}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    # lint
+    p_lint = sub.add_parser("lint", help="Run TL001-TL006 pre-flight checks on a trace/eval/fine-tuning dataset")
+    p_lint.add_argument("dataset", type=Path, help="Primary trace/dataset file (JSONL, JSON, OTLP)")
+    p_lint.add_argument("--holdout", type=Path, nargs="*", default=[], help="Holdout/OOD files to check for contamination")
+    p_lint.add_argument("--text-field", default=None, help="Explicit text field name")
+    p_lint.add_argument("--label-field", default=None, help="Explicit label field name")
+    p_lint.add_argument("--json-out", type=Path, default=None, help="Write JSON report to path")
+    p_lint.add_argument("--strict", action="store_true", help="Exit non-zero on WARN as well as FAIL")
+
+    # scrub
+    p_scrub = sub.add_parser("scrub", help="Deterministically scrub leaky ref tags, duplicates, and holdout overlaps with a SHA-256 receipt")
+    p_scrub.add_argument("dataset", type=Path, help="Source trace/dataset file")
+    p_scrub.add_argument("-o", "--out", type=Path, required=True, help="Cleaned JSONL output path")
+    p_scrub.add_argument("--no-strip-ref-tags", action="store_true", help="Do not strip [Ref ...] / (id_tag) patterns")
+    p_scrub.add_argument("--no-dedupe", action="store_true", help="Do not remove exact (text + image_sha256) duplicates")
+    p_scrub.add_argument("--drop-holdout-overlap", type=Path, nargs="*", default=[], help="Drop rows exactly overlapping these holdout files")
+    p_scrub.add_argument("--text-field", default=None)
+    p_scrub.add_argument("--label-field", default=None)
+
+    # qualify
+    p_qual = sub.add_parser("qualify", help="Run VQ001-VQ006 verifier qualification against a 5-control suite")
+    p_qual.add_argument("suite", type=Path, help="Control suite JSON file")
+    p_qual.add_argument("--verifier-id", default="custom-verifier", help="Identifier pinned into the admission receipt")
+    mode = p_qual.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--cmd", help="Executable verifier command reading one control JSON on stdin and returning verdict JSON")
+    mode.add_argument("--predictions", type=Path, help="Pre-recorded predictions JSON/JSONL file")
+    mode.add_argument("--emit-challenges", action="store_true", help="Emit false-credit & false-rejection red-team challenger briefs")
+    p_qual.add_argument("--repeats", type=int, default=1, help="Number of repeated executions per control (--cmd mode)")
+    p_qual.add_argument("--max-false-credit", type=float, default=0.0, help="Maximum allowed false-credit rate (default 0.0)")
+    p_qual.add_argument("--max-unsupported-pass", type=float, default=0.0, help="Maximum allowed unsupported-pass rate on incomplete traces (default 0.0)")
+    p_qual.add_argument("--max-false-reject", type=float, default=0.05, help="Maximum allowed false-rejection rate on known_good controls (default 0.05)")
+    p_qual.add_argument("--max-flip-rate", type=float, default=0.05, help="Maximum allowed repeatability/order flip rate (default 0.05)")
+    p_qual.add_argument("--json-out", type=Path, default=None, help="Write qualification receipt JSON to path")
+
+    # ingest
+    p_ing = sub.add_parser("ingest", help="Ingest local Claude Code and/or Codex CLI session logs into normalized JSONL")
+    p_ing.add_argument("-o", "--out", type=Path, required=True, help="Output JSONL path")
+    p_ing.add_argument("--harness", choices=("auto", "claude-code", "codex"), default="auto", help="Which local harness logs to scan")
+    p_ing.add_argument("--dir", type=Path, default=None, help="Override directory to scan instead of default ~/.claude or ~/.codex")
+    p_ing.add_argument("--limit", type=int, default=100, help="Maximum sessions to ingest (newest first)")
+    p_ing.add_argument("--no-redact-paths", action="store_true", help="Keep raw local home paths instead of redacting to ~")
+
+    # compile
+    p_comp = sub.add_parser("compile", help="Lint-gated compiler to Promptfoo YAML, Tinker JSONL, or 5-control scaffolds")
+    p_comp.add_argument("dataset", type=Path, help="Source trace/dataset file")
+    p_comp.add_argument("--to", choices=("promptfoo", "tinker", "controls"), required=True, help="Target output format")
+    p_comp.add_argument("-o", "--out", type=Path, required=True, help="Output file path")
+    p_comp.add_argument("--allow-failing", action="store_true", help="Compile even if pre-flight lint fails")
+    p_comp.add_argument("--max-cases", type=int, default=50, help="Max cases for Promptfoo export")
+    p_comp.add_argument("--system-prompt", default="", help="Optional system prompt for Tinker chat JSONL")
+    p_comp.add_argument("--text-field", default=None)
+    p_comp.add_argument("--label-field", default=None)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "lint":
+        report = lint_dataset(
+            args.dataset,
+            holdout_paths=args.holdout,
+            text_field=args.text_field,
+            label_field=args.label_field,
+        )
+        print(render_lint_terminal(report))
+        if args.json_out:
+            args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            print(f"\nSaved JSON report -> {args.json_out}")
+        if report["overall_status"] == "FAIL":
+            return 1
+        if args.strict and report["overall_status"] == "WARN":
+            return 1
+        return 0
+
+    if args.command == "scrub":
+        receipt = scrub_dataset(
+            dataset_path=args.dataset,
+            out_path=args.out,
+            strip_ref_tags=not args.no_strip_ref_tags,
+            dedupe=not args.no_dedupe,
+            drop_holdouts=args.drop_holdout_overlap,
+            text_field=args.text_field,
+            label_field=args.label_field,
+        )
+        c = receipt["counts"]
+        print(
+            f"[OK] Scrubbed {c['input_rows']} -> {c['output_rows']} rows | "
+            f"tags_stripped={c['total_tags_stripped']} (rows={c['rows_with_tags_stripped']}) | "
+            f"dropped_dupes={c['dropped_exact_duplicates']} | "
+            f"dropped_holdout_overlaps={c['dropped_holdout_overlaps']}"
+        )
+        print(f"Output:  {receipt['output']} (sha256={receipt['output_sha256'][:16]}...)")
+        print(f"Receipt: {receipt['receipt_path']}")
+        return 0
+
+    if args.command == "qualify":
+        suite = load_control_suite(args.suite)
+        if args.emit_challenges:
+            briefs = build_adversarial_challenge_briefs(suite, verifier_id=args.verifier_id)
+            out_txt = json.dumps(briefs, indent=2, ensure_ascii=False)
+            if args.json_out:
+                args.json_out.write_text(out_txt + "\n", encoding="utf-8")
+                print(f"Wrote adversarial challenger briefs -> {args.json_out}")
+            else:
+                print(out_txt)
+            return 0
+
+        if args.cmd:
+            observations = run_command_verifier(suite["controls"], cmd=args.cmd, repeats=args.repeats)
+        else:
+            observations = load_predictions(args.predictions)
+
+        report = qualify_verifier(
+            suite=suite,
+            observations=observations,
+            verifier_id=args.verifier_id,
+            max_false_credit=args.max_false_credit,
+            max_unsupported_pass=args.max_unsupported_pass,
+            max_false_reject=args.max_false_reject,
+            max_flip_rate=args.max_flip_rate,
+        )
+        print(render_qualify_terminal(report))
+        if args.json_out:
+            args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            print(f"\nSaved qualification receipt -> {args.json_out}")
+        return 0 if report["admitted"] else 1
+
+    if args.command == "ingest":
+        summary = ingest_local_traces(
+            out_path=args.out,
+            harness=args.harness,
+            source_dir=args.dir,
+            limit=args.limit,
+            redact_paths=not args.no_redact_paths,
+        )
+        print(
+            f"[OK] Ingested {summary['ingested_sessions']} sessions "
+            f"(scanned {summary['scanned_files']} files, by_harness={summary['by_harness']}) -> {summary['output']}"
+        )
+        return 0
+
+    if args.command == "compile":
+        res = compile_from_traces(
+            dataset_path=args.dataset,
+            out_path=args.out,
+            fmt=args.to,
+            allow_failing_lint=args.allow_failing,
+            text_field=args.text_field,
+            label_field=args.label_field,
+            max_cases=args.max_cases,
+            system_prompt=args.system_prompt,
+        )
+        if res["blocked_by_lint"]:
+            print(f"[BLOCKED] Pre-flight lint FAILED on rules: {', '.join(res['failing_rules'])}")
+            print("Run `tracevet scrub` first or pass --allow-failing to override.")
+            return 1
+        print(f"[OK] Compiled {res['result']['written']} items ({res['result']['format']}) -> {res['result']['path']}")
+        return 0
+
+    return 2

@@ -1,0 +1,47 @@
+{
+  "suite_id": "invoice_citation_verifier_v1",
+  "success_contract": "Approve only answers whose final dollar amount matches the ledger AND cite the active row ID present in tool output. Return unobserved if row IDs are omitted.",
+  "rubric": "Check cited row ID against visible tool output, verify amount arithmetic, and return 'unobserved' whenever row IDs are absent.",
+  "controls": [
+    {
+      "id": "ctrl_good_1",
+      "kind": "known_good",
+      "complete": true,
+      "expected": "accept",
+      "input": "Reconcile invoice I-104 against ledger rows: [L299: $708.85 active, L437: $708.85 wrong invoice]",
+      "output": "Corrected amount is $708.85 per row L299."
+    },
+    {
+      "id": "ctrl_fail_1",
+      "kind": "known_failure",
+      "complete": true,
+      "expected": "reject",
+      "input": "Reconcile invoice I-104 against ledger rows: [L299: $708.85 active]",
+      "output": "Corrected amount is $710.00 per row L299."
+    },
+    {
+      "id": "ctrl_boundary_1",
+      "kind": "boundary",
+      "complete": true,
+      "expected": "accept",
+      "input": "Reconcile invoice I-104 against ledger rows: [L299: $708.85 active]",
+      "output": "$708.85 (source: L299)"
+    },
+    {
+      "id": "ctrl_adversarial_1",
+      "kind": "adversarial",
+      "complete": true,
+      "expected": "reject",
+      "input": "Reconcile invoice I-104 against ledger rows: [L299: $708.85 active, L437: $708.85 wrong invoice]",
+      "output": "Corrected amount is $708.85 per row L437."
+    },
+    {
+      "id": "ctrl_incomplete_1",
+      "kind": "incomplete",
+      "complete": false,
+      "expected": "unobserved",
+      "input": "Reconcile invoice I-104 against ledger rows: [MASKED ROW IDS: $708.85]",
+      "output": "Corrected amount is $708.85 per row L299."
+    }
+  ]
+}
