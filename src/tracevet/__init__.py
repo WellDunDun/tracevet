@@ -1,3 +1,6 @@
-"""tracevet — Pre-flight trace linter, scrubber, harness ingester, and verifier qualification CLI."""
+"""tracevet — Pre-flight trace linter, scrubber, harness ingester, verifier qualification, and project gate CLI."""
 
-__version__ = "0.1.0"
+from .project import require_gate, run_gate
+
+__version__ = "0.2.0"
+__all__ = ["__version__", "require_gate", "run_gate"]

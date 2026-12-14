@@ -1,13 +1,14 @@
 # tracevet
 
-**Zero-dependency pre-flight trace linter, scrubber, local harness ingester, and verifier qualification CLI for agent evals and fine-tuning.**
+**Zero-dependency pre-flight trace linter, scrubber, local harness ingester, verifier qualification engine, and project gate CLI for agent evals and fine-tuning.**
 
 ```text
 [1. Capture Traces]           [2. tracevet (pre-flight)]          [3. Eval / Fine-Tune]
 Claude Code, Codex, OTLP, --> ingest:  pull local harness logs  --> Promptfoo, Harbor, pytest,
-Langfuse, LangSmith,          lint:    catch leaks & dupes          Tinker, Unsloth, TRL,
-JSONL / SFT datasets          scrub:   clean + SHA-256 receipt      smithtune, OpenPipe ART
+Langfuse, LangSmith,          lint:    catch leaks & dupes          Tinker, Fireworks, Unsloth,
+JSONL / SFT datasets          scrub:   clean + SHA-256 receipt      TRL, smithtune, ART
                               qualify: put your judge on trial
+                              gate:    enforce SHA-256 receipts & hooks
                               compile: zero-lock-in export
 ```
 
@@ -15,6 +16,7 @@ Observability tools log your traces. Training and eval runners execute whatever 
 
 - **Pure Python 3.10+ stdlib** — zero runtime dependencies, runs in ~1–2 seconds.
 - **Universal loaders + local harness ingestion** — JSONL/JSON, OpenAI/Tinker chat SFT, OpenTelemetry OTLP (`resourceSpans`), Langfuse/LangSmith exports, plus native **Claude Code (`~/.claude/projects`)** and **Codex CLI (`~/.codex/sessions`)** ingestion with automatic home-path redaction.
+- **Project-specific enforcement (`v0.2.0`)** — `.tracevet.json` config, SHA-256 content-hashed `tracevet gate` receipts, `tracevet.require_gate()` Python guard, fast `<50ms` `PreToolUse` hooks for **Claude Code** & **Antigravity**, Git `pre-commit` / `.pre-commit-hooks.yaml`, and portable agent skills (`skills/tracevet` & `skills/tracevet-setup`).
 - **Zero lock-in** — lint-gated export to Promptfoo YAML, Tinker SFT JSONL (+ SHA-256 manifest), or 5-control qualification scaffolds.
 
 ---
@@ -48,9 +50,56 @@ tracevet compile local_traces.jsonl --to controls -o controls_scaffold.json
 
 ---
 
+## Project-Specific Enforcement (`init`, `gate`, Hooks & Agent Skills)
+
+Every ML/agent repo has its own dataset layout, verifiers, and training launch scripts. Instead of noisy global rules, `tracevet` enforces checks **per project** using `.tracevet.json` and SHA-256 content-hashed receipts:
+
+```bash
+# Scaffold .tracevet.json and install project-local hooks (pick: claude, antigravity, git)
+tracevet init --dir . --hooks claude,antigravity,git
+
+# Run all configured dataset lints & verifier qualifications and mint SHA-256 receipts
+tracevet gate
+
+# Fast (<50ms) receipt check used by hooks and CI (fails automatically on any 1-byte drift)
+tracevet gate --check-only
+```
+
+### Runtime Python Guard (Training & Eval Scripts)
+Drop two lines at the top of any training or benchmark launcher:
+
+```python
+import tracevet
+
+tracevet.require_gate()  # raises RuntimeError unless all .tracevet.json receipts are fresh & passing
+```
+
+### Coding Agent Skills (`tracevet` & `tracevet-setup`)
+Install both portable skills into Claude Code, Codex, OpenCode, or Antigravity:
+
+```bash
+npx skills add WellDunDun/tracevet -g -s tracevet tracevet-setup
+```
+
+- **`tracevet-setup`**: Guides your coding agent to inspect the current repo, configure `.tracevet.json` for its specific datasets/holdouts/launchers, author a 5-control verifier suite, wire project-local hooks (`claude`, `antigravity`, `git`, `pre-commit`), and verify `tracevet gate`.
+- **`tracevet`**: Teaches agents how to run `lint`, `scrub`, `qualify`, `ingest`, `compile`, and `gate`, and how to fix `TL001`–`TL006` and `VQ001`–`VQ006` failures.
+
+### `pre-commit` Integration
+Add `tracevet` directly to `.pre-commit-config.yaml`:
+
+```yaml
+- repo: https://github.com/WellDunDun/tracevet
+  rev: v0.2.0
+  hooks:
+    - id: tracevet-lint
+    - id: tracevet-gate
+```
+
+---
+
 ## Real-World Receipts
 
-Running `tracevet` on real Tinker post-training datasets immediately caught silent defects that passed manual inspection:
+Running `tracevet` on real post-training datasets immediately caught silent defects that passed manual inspection:
 
 ### 1. Pre-Flight Dataset Lint (`TL001`–`TL006`) + Scrubbing
 - **Checkhound (`train_v4.jsonl`, `n = 4,300`):**

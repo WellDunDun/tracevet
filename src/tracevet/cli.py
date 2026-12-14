@@ -1,4 +1,4 @@
-"""CLI entrypoint for `tracevet` (`lint`, `scrub`, `qualify`, `ingest`, `compile`)."""
+"""CLI entrypoint for `tracevet` (`lint`, `scrub`, `qualify`, `ingest`, `compile`, `init`, `gate`, `hook-guard`, `lint-staged`)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,15 @@ from . import __version__
 from .compiler import compile_from_traces
 from .ingest import ingest_local_traces
 from .linter import lint_dataset
+from .project import (
+    DEFAULT_CONFIG_NAME,
+    find_project_config,
+    handle_hook_guard,
+    init_project,
+    lint_staged_files,
+    render_gate_terminal,
+    run_gate,
+)
 from .qualifier import (
     build_adversarial_challenge_briefs,
     load_control_suite,
@@ -82,6 +91,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--system-prompt", default="", help="Optional system prompt for Tinker chat JSONL")
     p_comp.add_argument("--text-field", default=None)
     p_comp.add_argument("--label-field", default=None)
+
+    # init
+    p_init = sub.add_parser("init", help="Scaffold project-local .tracevet.json config and optional hooks (claude, antigravity, git)")
+    p_init.add_argument("--dir", type=Path, default=Path("."), help="Project root directory (default: current directory)")
+    p_init.add_argument("--hooks", default="", help="Comma-separated hooks to install: claude,antigravity,git")
+    p_init.add_argument("--tracevet-bin", default="tracevet", help="Executable command written into installed hooks (default: tracevet)")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing .tracevet.json")
+
+    # gate
+    p_gate = sub.add_parser("gate", help="Run or verify SHA-256 receipts for every dataset and verifier in .tracevet.json")
+    p_gate.add_argument("--config", type=Path, default=None, help=f"Path to {DEFAULT_CONFIG_NAME} (auto-discovered upwards by default)")
+    p_gate.add_argument("--check-only", action="store_true", help="Fast (<50ms) verification of existing SHA-256 receipts without re-running lint/qualify")
+    p_gate.add_argument("--strict", action="store_true", help="Fail on WARN as well as FAIL across all datasets")
+    p_gate.add_argument("--json-out", type=Path, default=None, help="Write gate summary JSON to path")
+
+    # hook-guard
+    p_hook = sub.add_parser("hook-guard", help="Fast PreToolUse stdin/stdout guard for Claude Code and Antigravity hooks")
+    p_hook.add_argument("--config", type=Path, default=None, help=f"Optional explicit path to {DEFAULT_CONFIG_NAME}")
+
+    # lint-staged
+    p_staged = sub.add_parser("lint-staged", help="Lint specific files (e.g. from git pre-commit / pre-commit-hooks.yaml) honoring .tracevet.json")
+    p_staged.add_argument("files", type=Path, nargs="+", help="Dataset/trace files to lint")
+    p_staged.add_argument("--config", type=Path, default=None, help=f"Optional explicit path to {DEFAULT_CONFIG_NAME}")
+    p_staged.add_argument("--strict", action="store_true", help="Fail on WARN as well as FAIL")
 
     return p
 
@@ -190,6 +223,59 @@ def main(argv: list[str] | None = None) -> int:
             print("Run `tracevet scrub` first or pass --allow-failing to override.")
             return 1
         print(f"[OK] Compiled {res['result']['written']} items ({res['result']['format']}) -> {res['result']['path']}")
+        return 0
+
+    if args.command == "init":
+        hook_list = [h.strip() for h in args.hooks.split(",") if h.strip()]
+        res = init_project(
+            args.dir,
+            hooks=hook_list,
+            force=args.force,
+            tracevet_bin=args.tracevet_bin,
+        )
+        action = "Created" if res["created_config"] else "Kept existing"
+        print(
+            f"[OK] {action} {res['config_path']} "
+            f"(datasets={res['datasets_configured']}, discovered_suites={len(res['discovered_control_suites'])})"
+        )
+        for hname, hpath in res["installed_hooks"].items():
+            print(f"  [HOOK] {hname} -> {hpath}")
+        for hname, herr in res["hook_errors"].items():
+            print(f"  [ERR]  {hname}: {herr}", file=sys.stderr)
+        return 1 if res["hook_errors"] else 0
+
+    if args.command == "gate":
+        cfg_p = find_project_config(config_path=args.config)
+        if cfg_p is None:
+            print(f"[FAIL] No {DEFAULT_CONFIG_NAME} found. Run `tracevet init` first.", file=sys.stderr)
+            return 1
+        summary = run_gate(
+            cfg_p,
+            check_only=args.check_only,
+            strict_override=True if args.strict else None,
+        )
+        print(render_gate_terminal(summary))
+        if args.json_out:
+            args.json_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+            print(f"\nSaved gate summary -> {args.json_out}")
+        return 0 if summary["passed"] else 1
+
+    if args.command == "hook-guard":
+        stdin_text = sys.stdin.read()
+        rc, out_txt = handle_hook_guard(stdin_text, config_path=args.config)
+        if out_txt:
+            print(out_txt)
+        return rc
+
+    if args.command == "lint-staged":
+        res = lint_staged_files(args.files, config_path=args.config, strict=args.strict)
+        for item in res["checked"]:
+            tag = "PASS" if item["ok"] else "FAIL"
+            print(f"[{tag}] {item['file']} ({item['status']})")
+        if not res["passed"]:
+            for fail in res["failed"]:
+                print(render_lint_terminal(fail["report"]), file=sys.stderr)
+            return 1
         return 0
 
     return 2

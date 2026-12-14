@@ -1,0 +1,15 @@
+- id: tracevet-lint
+  name: tracevet pre-flight dataset lint
+  description: Run tracevet TL001-TL006 pre-flight leak & shortcut checks on staged JSONL trace/training datasets.
+  entry: tracevet lint-staged
+  language: python
+  files: '\.jsonl$'
+  pass_filenames: true
+
+- id: tracevet-gate
+  name: tracevet SHA-256 receipt gate
+  description: Verify fresh passing tracevet lint & verifier qualification SHA-256 receipts against .tracevet.json.
+  entry: tracevet gate --check-only
+  language: python
+  pass_filenames: false
+  always_run: true
