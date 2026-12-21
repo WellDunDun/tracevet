@@ -3,7 +3,7 @@ name: tracevet
 description: >-
   Run TraceVet pre-flight dataset linting (TL001-TL007), deterministic scrubbing,
   local harness trace ingestion, verifier qualification (VQ001-VQ006), lint-gated
-  compilation, and SHA-256 project gating. Use before launching fine-tuning, RL,
+  compilation, PEFT LoRA adapter checks (AD001-AD003), and SHA-256 project gating. Use before launching fine-tuning, RL,
   or eval sweeps, or whenever auditing agent trace datasets and LLM judges.
 ---
 
@@ -39,6 +39,10 @@ tracevet compile local_traces.jsonl --to controls -o controls_scaffold.json
 # 7. Run or verify project-wide SHA-256 gate (.tracevet.json)
 tracevet gate
 tracevet gate --check-only
+
+# 8. Check LoRA weights before loading or blending adapters
+tracevet adapter-check adapters/a --expected-rank 16 --merge-plan a.json --strict
+tracevet adapter-check adapters/a --compare adapters/b --json-out comparison.json
 ```
 
 ## Interpreting & Fixing Failures
@@ -58,5 +62,8 @@ tracevet gate --check-only
 | `VQ004` | Valid `known_good` work wrongly rejected or degenerate zero-approval judge | Fix overly brittle regex/format checks |
 | `VQ005` | Verdict flips across repeats or choice-order permutations (`>5%`) | Stabilize prompts/temperature or make verifier order-invariant |
 | `VQ006` | Receipt missing or SHA-256 drifted after suite/dataset edit | Re-run `tracevet gate` to mint fresh receipts |
+| `AD001` | Invalid LoRA pairs, shapes, ranks or values | Check FP32/FP16/BF16 factors against config and declared rank |
+| `AD002` | Scale, hashes or base provenance missing or inconsistent | Verify alpha, rsLoRA and both SHA-256 digests. Repeat `--merge-plan` in input order for pinned bases |
+| `AD003` | Bases, targets, shapes, ranks or scales differ | Resolve mismatches. Use midpoint norm ratios for scaled single-adapter controls and test behavior separately |
 
 To onboard a new repository with project-local `.tracevet.json` and hooks, use the companion **`tracevet-setup`** skill.

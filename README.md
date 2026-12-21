@@ -14,7 +14,7 @@ JSONL / SFT datasets          scrub:   clean + SHA-256 receipt      TRL, smithtu
 
 Observability tools log your traces. Training and eval runners execute whatever you give them. **`tracevet` sits in between** — proving your trace dataset is leakage-free and your judge/verifier is honest *before* you burn GPU credits or trust a benchmark score.
 
-- **Pure Python 3.10+ stdlib** — zero runtime dependencies, runs in ~1–2 seconds.
+- **Pure Python 3.10+ stdlib** — zero runtime dependencies. Adapter comparison time depends on tensor sizes and ranks.
 - **Universal loaders + local harness ingestion** — JSONL/JSON, OpenAI/Tinker chat SFT, OpenTelemetry OTLP (`resourceSpans`), Langfuse/LangSmith exports, plus native **Claude Code (`~/.claude/projects`)** and **Codex CLI (`~/.codex/sessions`)** ingestion with automatic home-path redaction.
 - **Project-specific enforcement (`v0.3.0`)** — `.tracevet.json` config, SHA-256 content-hashed `tracevet gate` receipts, lineage/group disjointness (`TL004`), temporal/causal timestamp leakage auditing (`TL007`), `tracevet.require_gate()` Python guard, fast `<50ms` `PreToolUse` hooks for **Claude Code** & **Antigravity**, Git `pre-commit` / `.pre-commit-hooks.yaml`, and portable agent skills (`skills/tracevet` & `skills/tracevet-setup`).
 - **Zero lock-in** — lint-gated export to Promptfoo YAML, Tinker SFT JSONL (+ SHA-256 manifest), or 5-control qualification scaffolds.
@@ -125,7 +125,7 @@ Running `examples/qualify_bet_c_adapter.py` across 6 saved Tinker judge arms (`7
 
 ## Rule Reference
 
-### Half 1 — Data & Trace Linter (`tracevet lint`)
+### Data & Trace Linter (`tracevet lint`)
 | Rule | Check |
 | --- | --- |
 | `TL001` | Row IDs, ID substrings, and high-purity reference tags leaking label info in prompts (row-level support + prior-lift calibrated; ignores plain code arguments) |
@@ -136,7 +136,7 @@ Running `examples/qualify_bet_c_adapter.py` across 6 saved Tinker judge arms (`7
 | `TL006` | Slice class-purity skew and multi-candidate routing/position/channel bias |
 | `TL007` | Temporal / causal timestamp integrity (post-cutoff async `res_ts > cutoff_ts` leaks, unconditional `res_ts < call_ts` inversions, non-finite timestamps, invalid/fractional steps, and post-cutoff standalone `[Step N]` headers) |
 
-### Half 2 — Verifier Qualification (`tracevet qualify`)
+### Verifier Qualification (`tracevet qualify`)
 | Rule | Check |
 | --- | --- |
 | `VQ001` | 5-control coverage (`known_good`, `known_failure`, `boundary`, `adversarial`, `incomplete`) |
@@ -145,6 +145,22 @@ Running `examples/qualify_bet_c_adapter.py` across 6 saved Tinker judge arms (`7
 | `VQ004` | False-rejection gate (valid `known_good` work wrongly rejected, or degenerate zero-approval judge) |
 | `VQ005` | Repeatability & choice-order permutation stability (verdict flip rate across trials/rotations) |
 | `VQ006` | Deterministic SHA-256 admission receipt (invalidated whenever suite, rubric, or verifier changes) |
+
+### LoRA adapter checks (`tracevet adapter-check`)
+
+```bash
+tracevet adapter-check adapters/a --expected-rank 16 --strict
+tracevet adapter-check adapters/a --compare adapters/b --json-out comparison.json
+tracevet adapter-check adapters/a adapters/b --merge-plan a.json --merge-plan b.json
+```
+
+Pass a PEFT directory or a `.safetensors` file. TraceVet finds `adapter_config.json` beside the weights or accepts it as the next argument. TraceVet reads ordinary linear LoRA factors with uniform rank and scale. It needs no model download or GPU.
+
+- **AD001** checks safetensors offsets, finite F32/F16/BF16 values, matching A/B pairs, and each inner dimension against `r`, the expected rank and any plan rank.
+- **AD002** hashes both files with SHA-256 and checks `lora_alpha / r` (or `lora_alpha / sqrt(r)` for rsLoRA). A missing base name warns unless the plan supplies a base or pins `mlx_repo` and `mlx_rev`.
+- **AD003** compares every pair. Conflicting bases, target maps or input/output shapes fail. Different ranks or scales warn. For compatible dimensions, the report gives Frobenius norms of the scaled updates, global and median per-module cosine, and the norm of their 50/50 mean. Multiply each adapter alone by its reported midpoint ratio to match the blend’s norm. Zero denominators are undefined and excluded from the median. Geometry cannot establish behavioral parity.
+
+Repeat `--merge-plan` in input order, starting with the first adapter. Each JSON object can declare `rank`, `scale`, `base_model`, `base_revision`, `adapter_sha256`, `config_sha256`, `adapter_bytes`, `n_factor_pairs` and packed `targets` (projection names mapped to lists of `{a, b, start}` slices). A mismatch exits 1. With `--strict`, warnings also exit 1.
 
 ---
 

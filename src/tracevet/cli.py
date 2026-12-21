@@ -1,4 +1,4 @@
-"""CLI entrypoint for `tracevet` (`lint`, `scrub`, `qualify`, `ingest`, `compile`, `init`, `gate`, `hook-guard`, `lint-staged`)."""
+"""CLI entrypoint for `tracevet` (`adapter-check`, `lint`, `scrub`, `qualify`, `ingest`, `compile`, `init`, `gate`, `hook-guard`, `lint-staged`)."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from .qualifier import (
     qualify_verifier,
     run_command_verifier,
 )
-from .reporters import render_lint_terminal, render_qualify_terminal
+from .reporters import render_adapter_terminal, render_lint_terminal, render_qualify_terminal
 from .scrubber import scrub_dataset
 
 
@@ -48,6 +48,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_lint.add_argument("--label-field", default=None, help="Explicit label field name")
     p_lint.add_argument("--json-out", type=Path, default=None, help="Write JSON report to path")
     p_lint.add_argument("--strict", action="store_true", help="Exit non-zero on WARN as well as FAIL")
+
+    adapter = sub.add_parser("adapter-check", help="Check PEFT LoRA integrity, scale and update geometry")
+    adapter.add_argument("adapters", type=Path, nargs="+", help="Directories or .safetensors files optionally followed by adapter_config.json")
+    adapter.add_argument("--compare", type=Path, nargs="+", default=[], help="Additional adapters to compare")
+    adapter.add_argument("--merge-plan", type=Path, action="append", default=[], help="Repeat in adapter order")
+    adapter.add_argument("--expected-rank", type=int, help="Require this rank for every adapter")
+    adapter.add_argument("--json-out", type=Path, help="Write JSON report to path")
+    adapter.add_argument("--strict", action="store_true", help="Exit non-zero on WARN as well as FAIL")
 
     # scrub
     p_scrub = sub.add_parser("scrub", help="Deterministically scrub leaky ref tags, duplicates, and holdout overlaps with a SHA-256 receipt")
@@ -124,7 +132,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "lint":
+    if args.command == "adapter-check":
+        from .adapters import check_adapters
+
+        paths = args.adapters + args.compare
+        try:
+            report = check_adapters(paths, merge_plans=args.merge_plan, expected_rank=args.expected_rank)
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(render_adapter_terminal(report))
+    elif args.command == "lint":
         report = lint_dataset(
             args.dataset,
             holdout_paths=args.holdout,
@@ -133,6 +150,8 @@ def main(argv: list[str] | None = None) -> int:
             group_keys=args.group_keys,
         )
         print(render_lint_terminal(report))
+
+    if args.command in ("adapter-check", "lint"):
         if args.json_out:
             args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
             print(f"\nSaved JSON report -> {args.json_out}")

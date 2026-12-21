@@ -126,3 +126,26 @@ def render_qualify_terminal(report: dict[str, Any]) -> str:
                 f"  Admitted: {res['admitted']} | Evaluated: {res['evaluated_controls']} | Missing: {res['missing_observations']} | Errors: {res['execution_errors']}"
             )
     return "\n".join(out)
+
+
+def render_adapter_terminal(report: dict[str, Any]) -> str:
+    def number(value: float | None) -> str:
+        return "undefined" if value is None else f"{value:.8f}"
+
+    out = [f"TRACEVET :: ADAPTER CHECK  [{report['overall_status']}]"]
+    for check in report["checks"]:
+        out.append(f"[{check['severity']}] {check['rule']} {check['name']}")
+        if "modules" in check:
+            out.append(f"  rank={check['rank']} modules={check['modules']} dtypes={','.join(check['dtypes'])}")
+        if "effective_scale" in check:
+            out.append(f"  alpha={check['lora_alpha']} effective_scale={check['effective_scale']}")
+            out.append(f"  adapter_sha256={check['adapter_sha256']}")
+            out.append(f"  config_sha256={check['config_sha256']}")
+        if "frobenius_norms" in check:
+            out.append("  Frobenius norms: " + " / ".join(map(number, check["frobenius_norms"])))
+            out.append(f"  global cosine={number(check['global_cosine'])} "
+                       f"median module cosine={number(check['median_module_cosine'])}")
+            out.append(f"  midpoint norm={number(check['midpoint_norm'])} "
+                       "ratios: " + " / ".join(map(number, check["midpoint_norm_ratios"])))
+        out.extend(f"  ! {message}" for message in check["issues"])
+    return "\n".join(out)
