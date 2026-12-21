@@ -10,7 +10,7 @@ description: >-
 
 # TraceVet Project Setup Skill
 
-Configure **project-specific** pre-flight trace linting (`TL001`–`TL006`) and verifier qualification (`VQ001`–`VQ006`) for the current repository. Every ML or agent repository has different dataset layouts, holdout splits, judges, and training entrypoints — never drop generic global hooks onto unrelated repositories.
+Configure **project-specific** pre-flight trace linting (`TL001`–`TL007`) and verifier qualification (`VQ001`–`VQ006`) for the current repository. Every ML or agent repository has different dataset layouts, holdout splits, judges, and training entrypoints — never drop generic global hooks onto unrelated repositories.
 
 ## Workflow
 
@@ -42,7 +42,7 @@ Run initial auto-discovery at the repository root:
 tracevet init --dir .
 ```
 Then **edit `.tracevet.json` specifically for this repository** (do not leave noisy auto-discovered scratch files behind):
-- **`datasets`:** Register only real canonical train/eval datasets, pairing each with its `holdouts`, explicit `text_field` / `label_field` if non-standard, and `strict: true` for release/training sets.
+- **`datasets`:** Register only real canonical train/eval datasets, pairing each with its `holdouts`, optional `group_keys` for lineage disjointness (`TL004`), explicit `text_field` / `label_field` if non-standard, and `strict: true` for release/training sets.
 - **`verifiers`:** Register each verifier/judge with its 5-control suite JSON, `verifier_id`, and either `cmd` (stdin JSON -> stdout `{"verdict": "accept|reject|unobserved"}`) or `predictions` file, plus `repeats >= 2` for nondeterministic judges.
 - **`guarded_command_patterns`:** Narrow the regexes to **this project's actual training/eval/upload commands** so normal shell commands (`pytest`, `git status`, `ls`) stay zero-friction.
 - **`receipt_dir`:** Default `.tracevet/receipts` (keep receipts committed or gitignored per team preference; receipts are content-hashed via SHA-256 and auto-invalidate on any 1-byte change to datasets, holdouts, suites, or predictions).
@@ -76,7 +76,7 @@ Optionally add the two other deterministic enforcement layers where appropriate:
 2. **`.pre-commit-config.yaml` (if the repo uses `pre-commit`):**
    ```yaml
    - repo: https://github.com/WellDunDun/tracevet
-     rev: v0.2.0
+     rev: v0.3.0
      hooks:
        - id: tracevet-lint
        - id: tracevet-gate
@@ -88,7 +88,7 @@ Optionally add the two other deterministic enforcement layers where appropriate:
    ```bash
    tracevet gate
    ```
-   Fix any `TL001`–`TL006` or `VQ001`–`VQ006` failures (use `tracevet scrub` for leaky ref tags, duplicates, or holdout overlaps) until `tracevet gate` passes cleanly.
+   Fix any `TL001`–`TL007` or `VQ001`–`VQ006` failures (use `tracevet scrub` for leaky ref tags, duplicates, or holdout overlaps) until `tracevet gate` passes cleanly.
 2. Verify fast hook-check mode (`<50ms`):
    ```bash
    tracevet gate --check-only

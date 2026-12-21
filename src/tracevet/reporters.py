@@ -54,9 +54,13 @@ def render_lint_terminal(report: dict[str, Any]) -> str:
             for h in res["holdouts"]:
                 fname = Path(h["file"]).name
                 slice_note = f" slices={h['exact_by_slice']}" if h.get("exact_by_slice") else ""
+                lin_n = h.get("total_lineage_overlap_values", 0)
+                lin_note = f", lineage_overlap={lin_n}" if lin_n else ""
                 out.append(
-                    f"  Holdout {fname} (n={h['rows']}): exact={h['exact_matches']}{slice_note}, template={h['skeleton_template_matches']}, fuzzy_5gram={h['fuzzy_5gram_matches_ge_0.50']}"
+                    f"  Holdout {fname} (n={h['rows']}): exact={h['exact_matches']}{slice_note}, template={h['skeleton_template_matches']}, fuzzy_5gram={h['fuzzy_5gram_matches_ge_0.50']}{lin_note}"
                 )
+                for lk, linfo in (h.get("lineage_overlaps") or {}).items():
+                    out.append(f"    ! shared {lk}: {linfo['count']} values (ex: {linfo['sample_values'][:3]})")
         elif rule == "TL005":
             out.append(
                 f"  Empty/tiny: {res['empty_or_tiny_texts']} | Unlabeled: {res['unlabeled_rows']} | Truncated: {res['truncated_evidence_hits']}"
@@ -70,6 +74,10 @@ def render_lint_terminal(report: dict[str, Any]) -> str:
                 out.append(f"    - {s['slice']}: n={s['rows']}, purity={s['purity']*100:.1f}% -> {s['dominant_label']}")
             if res["routing_bias_checks"]:
                 out.append(f"  Routing bias checks: {res['routing_bias_checks']}")
+        elif rule == "TL007" and res["severity"] != "SKIP":
+            out.append(
+                f"  Temporal rows: {res['temporal_rows_checked']} | Post-cutoff leaks: {res['post_cutoff_leaks']} | Inversions: {res['timestamp_inversions']} | Non-finite: {res['non_finite_timestamps']} | Step leaks/invalid: {res['post_cutoff_step_leaks'] + res['invalid_steps']}"
+            )
     return "\n".join(out)
 
 

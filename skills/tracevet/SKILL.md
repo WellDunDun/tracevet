@@ -1,7 +1,7 @@
 ---
 name: tracevet
 description: >-
-  Run TraceVet pre-flight dataset linting (TL001-TL006), deterministic scrubbing,
+  Run TraceVet pre-flight dataset linting (TL001-TL007), deterministic scrubbing,
   local harness trace ingestion, verifier qualification (VQ001-VQ006), lint-gated
   compilation, and SHA-256 project gating. Use before launching fine-tuning, RL,
   or eval sweeps, or whenever auditing agent trace datasets and LLM judges.
@@ -14,8 +14,9 @@ Use `tracevet` **before** launching training/RL runs or trusting eval/judge scor
 ## Core Commands
 
 ```bash
-# 1. Lint a dataset against holdouts (TL001-TL006)
+# 1. Lint a dataset against holdouts (TL001-TL007, including lineage keys & causal timestamps)
 tracevet lint train.jsonl --holdout dev.jsonl ood.jsonl --strict
+tracevet lint train.jsonl --holdout dev.jsonl --group-keys experiment_id lineage_id
 
 # 2. Deterministically scrub leaky ref tags, duplicates, and holdout overlap
 tracevet scrub train.jsonl -o train_clean.jsonl --drop-holdout-overlap dev.jsonl
@@ -47,9 +48,10 @@ tracevet gate --check-only
 | `TL001` | Row IDs or high-purity reference tags leak labels into prompts | Run `tracevet scrub` or remove IDs/tags from prompt templates |
 | `TL002` | Surface tokens (`>=92%` purity) or dumb 5-fold NB beat majority baseline | Balance distractors/labels, remove leaked keys (e.g. `mutated`, 100%-pure `error`/header cues) |
 | `TL003` | Exact `(text + image_sha256)` duplicates, template collapse, or label conflicts | Run `tracevet scrub` and diversify generator templates |
-| `TL004` | Train ↔ holdout exact, template, or rare 5-gram contamination | Deduplicate across splits with `--drop-holdout-overlap` |
+| `TL004` | Train ↔ holdout exact, template, rare 5-gram, or lineage/group key contamination | Deduplicate across splits with `--drop-holdout-overlap` and split by `experiment_id`/`lineage_id`/`bundle_hash` |
 | `TL005` | Empty/tiny rows, truncation markers, or missing image files | Fix data pipeline and regenerate truncated rows |
 | `TL006` | Slice class-purity skew (`>=85%`) or candidate position bias | Rebalance slices and randomize option/candidate ordering |
+| `TL007` | Temporal/causal leakage (`res_ts > cutoff_ts`), `res_ts < call_ts` inversions, non-finite timestamps, or post-cutoff `[Step N]` headers | Filter async outputs strictly by completion timestamp (`res_ts <= cutoff_ts`) and reject inverted/non-finite timestamps |
 | `VQ001` | Control suite missing one of the 5 required control classes | Add missing `known_good`, `known_failure`, `boundary`, `adversarial`, or `incomplete` controls |
 | `VQ002` | Bad or adversarial work accepted (false credit) | Tighten verifier logic / judge rubric until false-credit rate is `0%` |
 | `VQ003` | Incomplete-evidence trace accepted instead of `unobserved` | Enforce explicit abstention (`unobserved`) when required evidence is missing |

@@ -40,9 +40,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     # lint
-    p_lint = sub.add_parser("lint", help="Run TL001-TL006 pre-flight checks on a trace/eval/fine-tuning dataset")
+    p_lint = sub.add_parser("lint", help="Run TL001-TL007 pre-flight checks on a trace/eval/fine-tuning dataset")
     p_lint.add_argument("dataset", type=Path, help="Primary trace/dataset file (JSONL, JSON, OTLP)")
     p_lint.add_argument("--holdout", type=Path, nargs="*", default=[], help="Holdout/OOD files to check for contamination")
+    p_lint.add_argument("--group-keys", nargs="*", default=None, help="Extra metadata keys to enforce as disjoint between train and holdouts (TL004)")
     p_lint.add_argument("--text-field", default=None, help="Explicit text field name")
     p_lint.add_argument("--label-field", default=None, help="Explicit label field name")
     p_lint.add_argument("--json-out", type=Path, default=None, help="Write JSON report to path")
@@ -129,6 +130,7 @@ def main(argv: list[str] | None = None) -> int:
             holdout_paths=args.holdout,
             text_field=args.text_field,
             label_field=args.label_field,
+            group_keys=args.group_keys,
         )
         print(render_lint_terminal(report))
         if args.json_out:

@@ -21,7 +21,7 @@ from .linter import _image_sha256, norm_text
 from .loaders import load_traces
 
 STRIP_REF_BRACKET_RE = re.compile(r"\s*\[Ref\s+[^\]]+\]")
-STRIP_PAREN_ID_RE = re.compile(r"\s*\([a-z0-9]+(?:_[a-z0-9]+){1,}\)")
+STRIP_PAREN_ID_RE = re.compile(r"(?<![A-Za-z0-9_])[ \t]*\((?=[a-z0-9_]*\d)[a-z0-9]+(?:_[a-z0-9]+){1,}\)")
 MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 
 

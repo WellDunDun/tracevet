@@ -85,6 +85,23 @@ class TestScrubAndIngest(unittest.TestCase):
             claude_row = next(r for r in rows if r["harness"] == "claude-code")
             self.assertIn("my-skill/SKILL.md", claude_row["skills_read"])
 
+    def test_scrub_preserves_code_identifiers_while_stripping_ref_tags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "code.jsonl"
+            out = Path(td) / "clean.jsonl"
+            src.write_text(
+                json.dumps({
+                    "id": "c1",
+                    "label": "CONTINUE",
+                    "text": "def run(batch_size): return alloc(free_blocks) + fn(vec_1) [Ref tr2_att_001] (tr2_att_001)",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            receipt = scrub_dataset(src, out, strip_ref_tags=True, dedupe=False)
+            self.assertEqual(receipt["counts"]["total_tags_stripped"], 2)
+            cleaned_row = json.loads(out.read_text(encoding="utf-8").strip())
+            self.assertEqual(cleaned_row["text"], "def run(batch_size): return alloc(free_blocks) + fn(vec_1)")
+
 
 if __name__ == "__main__":
     unittest.main()

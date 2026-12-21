@@ -107,6 +107,7 @@ def _dataset_fingerprint(root: Path, ds: dict[str, Any], global_strict: bool) ->
         "holdouts": sorted(holdouts, key=lambda x: x["path"]),
         "text_field": ds.get("text_field"),
         "label_field": ds.get("label_field"),
+        "group_keys": list(ds.get("group_keys") or []),
         "strict": strict,
     }
     payload["fingerprint_sha256"] = hashlib.sha256(
@@ -210,6 +211,7 @@ def run_gate(
                 holdout_paths=holdout_paths,
                 text_field=ds.get("text_field"),
                 label_field=ds.get("label_field"),
+                group_keys=ds.get("group_keys"),
             )
             st = report["overall_status"]
             passed = (st == "PASS") or (st == "WARN" and not fp["strict"])
@@ -706,6 +708,7 @@ def lint_staged_files(
             holdout_paths=holdouts,
             text_field=ds.get("text_field") if ds else None,
             label_field=ds.get("label_field") if ds else None,
+            group_keys=ds.get("group_keys") if ds else None,
         )
         st = report["overall_status"]
         ok = (st == "PASS") or (st == "WARN" and not ds_strict)

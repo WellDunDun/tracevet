@@ -16,7 +16,7 @@ Observability tools log your traces. Training and eval runners execute whatever 
 
 - **Pure Python 3.10+ stdlib** — zero runtime dependencies, runs in ~1–2 seconds.
 - **Universal loaders + local harness ingestion** — JSONL/JSON, OpenAI/Tinker chat SFT, OpenTelemetry OTLP (`resourceSpans`), Langfuse/LangSmith exports, plus native **Claude Code (`~/.claude/projects`)** and **Codex CLI (`~/.codex/sessions`)** ingestion with automatic home-path redaction.
-- **Project-specific enforcement (`v0.2.0`)** — `.tracevet.json` config, SHA-256 content-hashed `tracevet gate` receipts, `tracevet.require_gate()` Python guard, fast `<50ms` `PreToolUse` hooks for **Claude Code** & **Antigravity**, Git `pre-commit` / `.pre-commit-hooks.yaml`, and portable agent skills (`skills/tracevet` & `skills/tracevet-setup`).
+- **Project-specific enforcement (`v0.3.0`)** — `.tracevet.json` config, SHA-256 content-hashed `tracevet gate` receipts, lineage/group disjointness (`TL004`), temporal/causal timestamp leakage auditing (`TL007`), `tracevet.require_gate()` Python guard, fast `<50ms` `PreToolUse` hooks for **Claude Code** & **Antigravity**, Git `pre-commit` / `.pre-commit-hooks.yaml`, and portable agent skills (`skills/tracevet` & `skills/tracevet-setup`).
 - **Zero lock-in** — lint-gated export to Promptfoo YAML, Tinker SFT JSONL (+ SHA-256 manifest), or 5-control qualification scaffolds.
 
 ---
@@ -89,7 +89,7 @@ Add `tracevet` directly to `.pre-commit-config.yaml`:
 
 ```yaml
 - repo: https://github.com/WellDunDun/tracevet
-  rev: v0.2.0
+  rev: v0.3.0
   hooks:
     - id: tracevet-lint
     - id: tracevet-gate
@@ -128,12 +128,13 @@ Running `examples/qualify_bet_c_adapter.py` across 6 saved Tinker judge arms (`7
 ### Half 1 — Data & Trace Linter (`tracevet lint`)
 | Rule | Check |
 | --- | --- |
-| `TL001` | Row IDs, ID substrings, and high-purity reference tags leaking label info in prompts |
+| `TL001` | Row IDs, ID substrings, and high-purity reference tags leaking label info in prompts (row-level support + prior-lift calibrated; ignores plain code arguments) |
 | `TL002` | Spurious surface shortcuts (high-purity tokens, structural headers, 5-fold random & slice-grouped NB probe) |
 | `TL003` | Multimodal-aware `(text + image_sha256)` exact duplicates, template collapse, and label conflicts |
-| `TL004` | Train ↔ holdout contamination (exact, skeleton template, and rare 5-gram Jaccard overlap) |
+| `TL004` | Train ↔ holdout contamination (exact, skeleton template, rare 5-gram Jaccard overlap, and lineage/group metadata keys like `experiment_id`, `run_key`, `seed_hash`, `bundle_hash`, or `--group-keys`) |
 | `TL005` | Evidence completeness & asset integrity (empty/tiny rows, truncation markers, missing image files) |
 | `TL006` | Slice class-purity skew and multi-candidate routing/position/channel bias |
+| `TL007` | Temporal / causal timestamp integrity (post-cutoff async `res_ts > cutoff_ts` leaks, unconditional `res_ts < call_ts` inversions, non-finite timestamps, invalid/fractional steps, and post-cutoff standalone `[Step N]` headers) |
 
 ### Half 2 — Verifier Qualification (`tracevet qualify`)
 | Rule | Check |

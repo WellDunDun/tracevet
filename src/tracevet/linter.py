@@ -1,12 +1,13 @@
-"""Half 1: Pre-flight Trace & Dataset Linter (Rules TL001-TL006).
+"""Half 1: Pre-flight Trace & Dataset Linter (Rules TL001-TL007).
 
 Catches silent dataset/trace defects before you trust an eval or spend fine-tuning compute:
   TL001  ID / reference-tag / label-token leakage inside input text
   TL002  Spurious surface shortcuts & dumb Naive Bayes 5-fold CV probe
   TL003  Multimodal-aware exact duplicates, template collapse, and label conflicts
-  TL004  Train <-> holdout contamination (exact, template skeleton, rare 5-gram Jaccard)
+  TL004  Train <-> holdout contamination (exact, template skeleton, rare 5-gram Jaccard, lineage/group keys)
   TL005  Evidence completeness & asset integrity (empty, truncated, missing image files)
   TL006  Slice class-purity skew & multi-candidate routing/order/channel bias
+  TL007  Temporal / causal timestamp leakage, inversions, non-finite timestamps, and post-cutoff steps
 """
 
 from __future__ import annotations
@@ -16,14 +17,17 @@ import math
 import random
 import re
 from collections import Counter, defaultdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from .loaders import TraceRecord, load_traces
 
 TOKEN_RE = re.compile(r"[A-Za-z0-9_@./:-]{2,}")
+# Parenthesized ref tags must contain a digit and not immediately follow a word char
+# (prevents false positives on code arguments like `alloc(free_blocks)` or `(batch_size)`).
 REF_TAG_RE = re.compile(
-    r"(\[Ref [^\]]+\]|\([a-z0-9_]+(?:_[a-z0-9]+){1,}\)|#[0-9]{2,}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"
+    r"(\[Ref [^\]]+\]|(?<![A-Za-z0-9_])\((?=[a-z0-9_]*\d)[a-z0-9]+(?:_[a-z0-9]+){1,}\)|#[0-9]{2,}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"
 )
 TRUNCATION_RE = re.compile(
     r"(\.\.\.\s*$|\[truncated\]|<truncated>|\[omitted\]|output omitted)", re.IGNORECASE
@@ -31,6 +35,28 @@ TRUNCATION_RE = re.compile(
 DIGIT_NORM_RE = re.compile(r"\b\d+\b")
 HEX_NORM_RE = re.compile(r"\b[0-9a-f]{8,}\b", re.IGNORECASE)
 WS_RE = re.compile(r"\s+")
+STANDALONE_STEP_HEADER_RE = re.compile(r"^\[Step\s+(\d+)\][ \t]*$", re.MULTILINE)
+
+DEFAULT_LINEAGE_KEYS: tuple[str, ...] = (
+    "group_id",
+    "lineage_id",
+    "experiment_id",
+    "experiment",
+    "parent_id",
+    "run_key",
+    "seed_hash",
+    "bundle_hash",
+    "artifact_hash",
+    "doc_id",
+    "source_url",
+)
+_IGNORED_LINEAGE_VALUES = {"", "none", "null", "unknown", "<unknown>", "baseline", "n/a"}
+_CUTOFF_TS_KEYS = ("cutoff_ts", "cut_ts", "decision_ts", "prefix_ts")
+_CUTOFF_STEP_KEYS = ("cutoff_step", "total_steps", "cut_step")
+_EVENT_LIST_KEYS = ("events", "tool_calls", "steps", "actions", "eval_events")
+_CALL_TS_KEYS = ("call_ts", "start_ts", "ts", "timestamp")
+_RES_TS_KEYS = ("res_ts", "result_ts", "end_ts", "completed_ts", "completion_ts")
+_RESULT_PAYLOAD_KEYS = ("result", "output", "tool_output", "content", "score", "reward", "status")
 
 
 def norm_text(s: str) -> str:
@@ -74,6 +100,10 @@ def check_tl001_id_leakage(records: list[TraceRecord]) -> dict[str, Any]:
     ref_tag_by_pattern: dict[str, Counter] = defaultdict(Counter)
     ref_tag_examples: dict[str, list[str]] = defaultdict(list)
 
+    lbl_totals = Counter(r.label or "<unlabeled>" for r in records)
+    n_total = max(len(records), 1)
+    class_priors = {lbl: cnt / n_total for lbl, cnt in lbl_totals.items()}
+
     for idx, rec in enumerate(records):
         rid = rec.record_id
         t_low = rec.text.lower()
@@ -86,11 +116,16 @@ def check_tl001_id_leakage(records: list[TraceRecord]) -> dict[str, Any]:
                 if len(tail) >= 5 and tail in t_low:
                     id_part_hits.append({"row": idx, "id": rid, "matched": tail, "label": rec.label})
 
+        # Count unique rows (document frequency) per normalized tag pattern so one long trace
+        # repeating a tag cannot masquerade as dozens of independent rows.
+        seen_pats: set[str] = set()
         for m in REF_TAG_RE.findall(rec.text):
             pat = re.sub(r"\d+", "<N>", m)
-            ref_tag_by_pattern[pat][rec.label or "<unlabeled>"] += 1
-            if len(ref_tag_examples[pat]) < 3:
+            if len(ref_tag_examples[pat]) < 3 and m not in ref_tag_examples[pat]:
                 ref_tag_examples[pat].append(m)
+            if pat not in seen_pats:
+                seen_pats.add(pat)
+                ref_tag_by_pattern[pat][rec.label or "<unlabeled>"] += 1
 
     leaky_tags = []
     for pat, ctr in ref_tag_by_pattern.items():
@@ -99,13 +134,17 @@ def check_tl001_id_leakage(records: list[TraceRecord]) -> dict[str, Any]:
             continue
         top_lbl, top_cnt = ctr.most_common(1)[0]
         purity = top_cnt / total
-        if purity >= 0.85:
+        prior = class_priors.get(top_lbl, 0.0)
+        lift = purity - prior
+        if purity >= 0.85 and lift >= 0.10:
             leaky_tags.append(
                 {
                     "pattern": pat,
                     "count": total,
                     "dominant_label": top_lbl,
                     "purity": round(purity, 4),
+                    "prior": round(prior, 4),
+                    "lift": round(lift, 4),
                     "distribution": dict(ctr),
                     "examples": ref_tag_examples[pat],
                 }
@@ -115,7 +154,7 @@ def check_tl001_id_leakage(records: list[TraceRecord]) -> dict[str, Any]:
     is_fail = bool(
         id_exact_hits
         or id_part_hits
-        or any(t["purity"] >= 0.95 and t["count"] >= 25 for t in leaky_tags)
+        or any(t["purity"] >= 0.95 and t["count"] >= 25 and t["lift"] >= 0.15 for t in leaky_tags)
     )
     severity = "FAIL" if is_fail else ("WARN" if leaky_tags else "PASS")
     return {
@@ -381,19 +420,38 @@ def check_tl003_duplicates(records: list[TraceRecord]) -> dict[str, Any]:
     }
 
 
+def _extract_lineage_values(raw: dict[str, Any], key: str) -> list[str]:
+    val = raw.get(key)
+    if val is None:
+        return []
+    items = val if isinstance(val, (list, tuple, set)) else [val]
+    out: list[str] = []
+    for item in items:
+        if item is None or isinstance(item, bool):
+            continue
+        s = str(item).strip()
+        if s and s.lower() not in _IGNORED_LINEAGE_VALUES:
+            out.append(s)
+    return out
+
+
 def check_tl004_contamination(
     train_records: list[TraceRecord],
     holdout_paths: list[Path],
     text_field: str | None = None,
     label_field: str | None = None,
+    group_keys: list[str] | None = None,
 ) -> dict[str, Any]:
     if not holdout_paths:
         return {
             "rule": "TL004",
-            "name": "Train <-> Holdout Contamination",
+            "name": "Train <-> Holdout Contamination & Lineage Disjointness",
             "severity": "SKIP",
             "reason": "no holdouts supplied",
         }
+
+    lineage_keys = list(dict.fromkeys([*DEFAULT_LINEAGE_KEYS, *(group_keys or [])]))
+    train_lineage: dict[str, set[str]] = defaultdict(set)
 
     img_cache: dict[str, str] = {}
     train_exact: dict[tuple[str, str], int] = {}
@@ -409,6 +467,9 @@ def check_tl004_contamination(
         train_ngrams.append(ngs)
         for ng in ngs:
             inv[ng].append(i)
+        for lk in lineage_keys:
+            for lv in _extract_lineage_values(rec.raw, lk):
+                train_lineage[lk].add(lv)
 
     max_df = max(10, int(0.05 * len(train_records)))
     inv = {ng: idxs for ng, idxs in inv.items() if len(idxs) <= max_df}
@@ -422,8 +483,14 @@ def check_tl004_contamination(
         exact_hits = []
         skel_hits = []
         fuzzy_hits = []
+        holdout_lineage: dict[str, set[str]] = defaultdict(set)
 
         for j, hrec in enumerate(h_recs):
+            for lk in lineage_keys:
+                if lk in train_lineage:
+                    for lv in _extract_lineage_values(hrec.raw, lk):
+                        holdout_lineage[lk].add(lv)
+
             hn = norm_text(hrec.text)
             h_img = _image_sha256(hrec.image_path, img_cache)
             if (hn, h_img) in train_exact:
@@ -473,7 +540,19 @@ def check_tl004_contamination(
                         }
                     )
 
-        if exact_hits:
+        lineage_overlaps: dict[str, dict[str, Any]] = {}
+        total_lineage_overlap = 0
+        for lk in lineage_keys:
+            if lk in train_lineage and lk in holdout_lineage:
+                shared_vals = sorted(train_lineage[lk] & holdout_lineage[lk])
+                if shared_vals:
+                    lineage_overlaps[lk] = {
+                        "count": len(shared_vals),
+                        "sample_values": shared_vals[:8],
+                    }
+                    total_lineage_overlap += len(shared_vals)
+
+        if exact_hits or total_lineage_overlap > 0:
             any_fail = True
         elif skel_hits or fuzzy_hits:
             any_warn = True
@@ -485,6 +564,8 @@ def check_tl004_contamination(
                 "exact_matches": len(exact_hits),
                 "skeleton_template_matches": len(skel_hits),
                 "fuzzy_5gram_matches_ge_0.50": len(fuzzy_hits),
+                "total_lineage_overlap_values": total_lineage_overlap,
+                "lineage_overlaps": lineage_overlaps,
                 "exact_by_slice": dict(Counter(h["slice"] for h in exact_hits)),
                 "sample_exact": exact_hits[:5],
                 "sample_skeleton": skel_hits[:5],
@@ -494,8 +575,9 @@ def check_tl004_contamination(
 
     return {
         "rule": "TL004",
-        "name": "Train <-> Holdout Contamination",
+        "name": "Train <-> Holdout Contamination & Lineage Disjointness",
         "severity": "FAIL" if any_fail else ("WARN" if any_warn else "PASS"),
+        "checked_lineage_keys": lineage_keys,
         "holdouts": per_holdout,
     }
 
@@ -605,22 +687,234 @@ def check_tl006_slice_and_order_bias(records: list[TraceRecord]) -> dict[str, An
     }
 
 
+def _parse_timestamp(val: Any) -> tuple[float | None, bool]:
+    """Parse numeric epoch or ISO-8601 timestamp into float seconds.
+
+    Returns (parsed_float, is_valid). Missing/None returns (None, True).
+    Non-finite floats (`nan`, `inf`), booleans, or unparseable strings return (None, False).
+    """
+    if val is None:
+        return None, True
+    if isinstance(val, bool):
+        return None, False
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return (f, True) if math.isfinite(f) else (None, False)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None, True
+        try:
+            f = float(s)
+            return (f, True) if math.isfinite(f) else (None, False)
+        except ValueError:
+            pass
+        try:
+            iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+            dt = datetime.fromisoformat(iso)
+            return dt.timestamp(), True
+        except ValueError:
+            return None, False
+    return None, False
+
+
+def _parse_int_step(val: Any) -> tuple[int | None, bool]:
+    """Parse an integer step index; rejects booleans, NaN/Inf, and fractional floats like 8.5."""
+    if val is None:
+        return None, True
+    if isinstance(val, bool):
+        return None, False
+    if isinstance(val, int):
+        return (val, True) if val >= 0 else (None, False)
+    if isinstance(val, float):
+        if math.isfinite(val) and val >= 0 and val.is_integer():
+            return int(val), True
+        return None, False
+    return None, False
+
+
+def check_tl007_causal_integrity(records: list[TraceRecord]) -> dict[str, Any]:
+    """Check trajectory/prefix datasets for temporal/causal leakage and timestamp integrity."""
+    temporal_rows = 0
+    post_cutoff_leaks: list[dict[str, Any]] = []
+    timestamp_inversions: list[dict[str, Any]] = []
+    non_finite_timestamps: list[dict[str, Any]] = []
+    post_cutoff_step_leaks: list[dict[str, Any]] = []
+    invalid_steps: list[dict[str, Any]] = []
+
+    for idx, rec in enumerate(records):
+        raw = rec.raw
+        if not isinstance(raw, dict):
+            continue
+
+        cut_key = next((k for k in _CUTOFF_TS_KEYS if k in raw and raw[k] is not None), None)
+        step_key = next((k for k in _CUTOFF_STEP_KEYS if k in raw and raw[k] is not None), None)
+        ev_key = next((k for k in _EVENT_LIST_KEYS if isinstance(raw.get(k), list)), None)
+
+        if cut_key is None and step_key is None and ev_key is None:
+            continue
+        temporal_rows += 1
+
+        cut_ts: float | None = None
+        if cut_key is not None:
+            cut_ts, ok = _parse_timestamp(raw[cut_key])
+            if not ok:
+                non_finite_timestamps.append({"row": idx, "id": rec.record_id, "field": cut_key, "value": str(raw[cut_key])})
+
+        cut_step: int | None = None
+        if step_key is not None:
+            cut_step, ok = _parse_int_step(raw[step_key])
+            if not ok:
+                invalid_steps.append({"row": idx, "id": rec.record_id, "field": step_key, "value": str(raw[step_key])})
+            elif cut_step is not None:
+                for m in STANDALONE_STEP_HEADER_RE.finditer(rec.text):
+                    hdr_step = int(m.group(1))
+                    if hdr_step > cut_step:
+                        post_cutoff_step_leaks.append(
+                            {
+                                "row": idx,
+                                "id": rec.record_id,
+                                "source": "text_header",
+                                "step": hdr_step,
+                                "cutoff_step": cut_step,
+                            }
+                        )
+                        break
+
+        if ev_key is not None:
+            for ev_idx, ev in enumerate(raw[ev_key]):
+                if not isinstance(ev, dict):
+                    continue
+                c_key = next((k for k in _CALL_TS_KEYS if k in ev and ev[k] is not None), None)
+                r_key = next((k for k in _RES_TS_KEYS if k in ev and ev[k] is not None), None)
+
+                c_ts: float | None = None
+                r_ts: float | None = None
+                if c_key is not None:
+                    c_ts, ok = _parse_timestamp(ev[c_key])
+                    if not ok:
+                        non_finite_timestamps.append(
+                            {"row": idx, "id": rec.record_id, "event_idx": ev_idx, "field": c_key, "value": str(ev[c_key])}
+                        )
+                if r_key is not None:
+                    r_ts, ok = _parse_timestamp(ev[r_key])
+                    if not ok:
+                        non_finite_timestamps.append(
+                            {"row": idx, "id": rec.record_id, "event_idx": ev_idx, "field": r_key, "value": str(ev[r_key])}
+                        )
+
+                # Unconditional timestamp monotonicity check (even when cutoff_ts is absent)
+                if c_ts is not None and r_ts is not None and r_ts < c_ts:
+                    timestamp_inversions.append(
+                        {
+                            "row": idx,
+                            "id": rec.record_id,
+                            "event_idx": ev_idx,
+                            "call_ts": c_ts,
+                            "res_ts": r_ts,
+                        }
+                    )
+
+                if cut_ts is not None:
+                    has_result_payload = any(
+                        k in ev and ev[k] is not None and ev[k] != ""
+                        for k in _RESULT_PAYLOAD_KEYS
+                    )
+                    if c_ts is not None and c_ts > cut_ts:
+                        post_cutoff_leaks.append(
+                            {
+                                "row": idx,
+                                "id": rec.record_id,
+                                "event_idx": ev_idx,
+                                "kind": "future_call",
+                                "delay_s": round(c_ts - cut_ts, 4),
+                            }
+                        )
+                    elif r_ts is not None and r_ts > cut_ts and (has_result_payload or c_ts is None):
+                        post_cutoff_leaks.append(
+                            {
+                                "row": idx,
+                                "id": rec.record_id,
+                                "event_idx": ev_idx,
+                                "kind": "delayed_output_after_cutoff",
+                                "delay_s": round(r_ts - cut_ts, 4),
+                            }
+                        )
+
+                if "step" in ev and ev["step"] is not None:
+                    ev_step, ok = _parse_int_step(ev["step"])
+                    if not ok:
+                        invalid_steps.append(
+                            {"row": idx, "id": rec.record_id, "event_idx": ev_idx, "field": "step", "value": str(ev["step"])}
+                        )
+                    elif cut_step is not None and ev_step is not None and ev_step > cut_step:
+                        post_cutoff_step_leaks.append(
+                            {
+                                "row": idx,
+                                "id": rec.record_id,
+                                "source": "event_step",
+                                "event_idx": ev_idx,
+                                "step": ev_step,
+                                "cutoff_step": cut_step,
+                            }
+                        )
+
+    if temporal_rows == 0:
+        return {
+            "rule": "TL007",
+            "name": "Temporal / Causal Leakage & Timestamp Integrity",
+            "severity": "SKIP",
+            "reason": "no temporal/cutoff metadata detected",
+        }
+
+    any_fail = bool(
+        post_cutoff_leaks
+        or timestamp_inversions
+        or non_finite_timestamps
+        or post_cutoff_step_leaks
+        or invalid_steps
+    )
+    return {
+        "rule": "TL007",
+        "name": "Temporal / Causal Leakage & Timestamp Integrity",
+        "severity": "FAIL" if any_fail else "PASS",
+        "temporal_rows_checked": temporal_rows,
+        "post_cutoff_leaks": len(post_cutoff_leaks),
+        "timestamp_inversions": len(timestamp_inversions),
+        "non_finite_timestamps": len(non_finite_timestamps),
+        "post_cutoff_step_leaks": len(post_cutoff_step_leaks),
+        "invalid_steps": len(invalid_steps),
+        "sample_post_cutoff_leaks": post_cutoff_leaks[:8],
+        "sample_inversions": timestamp_inversions[:8],
+        "sample_non_finite": non_finite_timestamps[:8],
+        "sample_step_leaks": (post_cutoff_step_leaks + invalid_steps)[:8],
+    }
+
+
 def lint_dataset(
     dataset_path: Path,
     holdout_paths: list[Path] | None = None,
     text_field: str | None = None,
     label_field: str | None = None,
+    group_keys: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run all TL001-TL006 pre-flight checks on a dataset and optional holdouts."""
+    """Run all TL001-TL007 pre-flight checks on a dataset and optional holdouts."""
     records = load_traces(dataset_path, text_field=text_field, label_field=label_field)
     formats = dict(Counter(r.format_detected for r in records))
     checks = [
         check_tl001_id_leakage(records),
         check_tl002_surface_shortcuts(records),
         check_tl003_duplicates(records),
-        check_tl004_contamination(records, holdout_paths or [], text_field=text_field, label_field=label_field),
+        check_tl004_contamination(
+            records,
+            holdout_paths or [],
+            text_field=text_field,
+            label_field=label_field,
+            group_keys=group_keys,
+        ),
         check_tl005_completeness(records),
         check_tl006_slice_and_order_bias(records),
+        check_tl007_causal_integrity(records),
     ]
     overall = "FAIL" if any(c["severity"] == "FAIL" for c in checks) else (
         "WARN" if any(c["severity"] == "WARN" for c in checks) else "PASS"
