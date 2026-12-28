@@ -63,7 +63,8 @@ jobs:
           echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
       - name: Skip publish when already on npm
         if: steps.check.outputs.should_publish == 'false'
-        run: echo "Skipping publish: tracevet@${{ steps.check.outputs.current }} already exists on npm."
+        run: |
+          echo "Skipping publish: tracevet@${{ steps.check.outputs.current }} already exists on npm."
       - name: Publish via npm Trusted Publishing
         if: steps.check.outputs.should_publish == 'true'
         working-directory: npm
