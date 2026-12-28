@@ -136,9 +136,11 @@ def render_adapter_terminal(report: dict[str, Any]) -> str:
     for check in report["checks"]:
         out.append(f"[{check['severity']}] {check['rule']} {check['name']}")
         if "modules" in check:
-            out.append(f"  rank={check['rank']} modules={check['modules']} dtypes={','.join(check['dtypes'])}")
+            fmt_note = f" format={check['adapter_format']}" if check.get("adapter_format") else ""
+            out.append(f"  rank={check['rank']} modules={check['modules']} dtypes={','.join(check['dtypes'])}{fmt_note}")
         if "effective_scale" in check:
-            out.append(f"  alpha={check['lora_alpha']} effective_scale={check['effective_scale']}")
+            alpha_str = "n/a" if check["lora_alpha"] is None else str(check["lora_alpha"])
+            out.append(f"  alpha={alpha_str} effective_scale={check['effective_scale']}")
             out.append(f"  adapter_sha256={check['adapter_sha256']}")
             out.append(f"  config_sha256={check['config_sha256']}")
         if "frobenius_norms" in check:

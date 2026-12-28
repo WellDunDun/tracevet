@@ -54,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lint.add_argument("--json-out", type=Path, default=None, help="Write JSON report to path")
     p_lint.add_argument("--strict", action="store_true", help="Exit non-zero on WARN as well as FAIL")
 
-    adapter = sub.add_parser("adapter-check", help="Check PEFT LoRA integrity, scale and update geometry")
+    adapter = sub.add_parser("adapter-check", help="Check PEFT and MLX-LoRA integrity, scale and update geometry")
     adapter.add_argument("adapters", type=Path, nargs="+", help="Directories or .safetensors files optionally followed by adapter_config.json")
     adapter.add_argument("--compare", type=Path, nargs="+", default=[], help="Additional adapters to compare")
     adapter.add_argument("--merge-plan", type=Path, action="append", default=[], help="Repeat in adapter order")
@@ -66,7 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
         "adapter-perturb",
         help="Generate deterministic norm-matched Gaussian-perturbed LoRA copies for basin-width / stability probes",
     )
-    perturb.add_argument("adapter", type=Path, help="Source PEFT adapter directory or .safetensors file")
+    perturb.add_argument("adapter", type=Path, help="Source PEFT or MLX-LoRA adapter directory or .safetensors file")
     perturb.add_argument("--config", type=Path, default=None, help="Explicit adapter_config.json path when source is a standalone .safetensors file")
     perturb.add_argument("-o", "--out", type=Path, required=True, help="Output directory (single variant) or root directory (multi-lam/seed sweep)")
     perturb.add_argument("--lam", type=float, nargs="+", required=True, help="Perturbation fraction(s) in [0, 1] for T(lam) = (1 - lam) * T + lam * R")

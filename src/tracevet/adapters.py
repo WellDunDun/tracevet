@@ -1,4 +1,4 @@
-"""Read-only checks for uniform-rank PEFT LoRA adapters."""
+"""Read-only checks and deterministic perturbation for uniform-rank PEFT & MLX-LoRA adapters."""
 
 from __future__ import annotations
 
@@ -57,11 +57,19 @@ class _Adapter:
     pairs: _Pairs
     rank: int
     scale: float
+    adapter_format: str
     base: str | None
     revision: str | None
     mlx_repo: str | None
     mlx_rev: str | None
     targets: dict | None
+
+
+def _io_dims(adapter_format: str, a: _Tensor, b: _Tensor) -> tuple[int, int]:
+    """Return (in_dim, out_dim) for a LoRA (A, B) factor pair."""
+    if adapter_format == "mlx_lora":
+        return a.rows, b.cols
+    return a.cols, b.rows
 
 
 def _unique(pairs):
@@ -85,7 +93,7 @@ def _ints(value: Any, minimum: int) -> bool:
             and all(type(n) is int and n >= minimum for n in value))
 
 
-def _read_pairs(path: Path, rank: int) -> _Pairs:
+def _read_pairs(path: Path, rank: int, adapter_format: str = "peft") -> _Pairs:
     size = path.stat().st_size
     factors: dict[str, dict[str, _Tensor]] = {}
     with path.open("rb") as stream:
@@ -96,19 +104,29 @@ def _read_pairs(path: Path, rank: int) -> _Pairs:
         header.pop("__metadata__", None)
         start = 8 + length
         for name, info in header.items():
-            match = re.fullmatch(r"(.+)\.lora_([AB])(?:\.([^.]+))?\.weight", name)
-            if not match or not isinstance(info, dict):
-                raise ValueError(f"unsupported tensor {name!r}, expected linear LoRA weights")
-            module, side, tag = match.groups()
-            if tag:
-                module += f"[{tag}]"
+            if adapter_format == "mlx_lora":
+                match = re.fullmatch(r"(.+)\.lora_([ab])", name)
+                if not match or not isinstance(info, dict):
+                    raise ValueError(f"unsupported tensor {name!r}, expected MLX-LoRA lora_a/lora_b weights")
+                module, raw_side = match.groups()
+                side = raw_side.upper()
+            else:
+                match = re.fullmatch(r"(.+)\.lora_([AB])(?:\.([^.]+))?\.weight", name)
+                if not match or not isinstance(info, dict):
+                    raise ValueError(f"unsupported tensor {name!r}, expected linear LoRA weights")
+                module, side, tag = match.groups()
+                if tag:
+                    module += f"[{tag}]"
             dtype = info.get("dtype")
             if dtype not in ("F32", "F16", "BF16"):
                 raise ValueError(f"{name}: unsupported dtype {dtype!r}")
             if not _ints(info.get("shape"), 1) or not _ints(info.get("data_offsets"), 0):
                 raise ValueError(f"{name}: invalid shape or data_offsets")
             rows, cols = info["shape"]
-            inner = rows if side == "A" else cols
+            if adapter_format == "mlx_lora":
+                inner = cols if side == "A" else rows
+            else:
+                inner = rows if side == "A" else cols
             if inner != rank:
                 raise ValueError(f"{name}: tensor rank {inner} != config r={rank}")
             lo, hi = info["data_offsets"]
@@ -124,7 +142,9 @@ def _read_pairs(path: Path, rank: int) -> _Pairs:
         pairs = {}
         for module, group in sorted(factors.items()):
             if len(group) != 2:
-                raise ValueError(f"{module}: missing lora_{'B' if 'A' in group else 'A'}")
+                missing = "b" if "A" in group else "a"
+                missing = missing if adapter_format == "mlx_lora" else missing.upper()
+                raise ValueError(f"{module}: missing lora_{missing}")
             pairs[module] = group["A"], group["B"]
 
         tensors = [t for pair in pairs.values() for t in pair]
@@ -183,56 +203,121 @@ def _validate_targets(targets: dict, pairs: _Pairs) -> None:
         raise ValueError(f"plan targets omit {len(remaining)} factor pairs")
 
 
+def _resolve_dir_weights(path: Path) -> Path:
+    peft_w = path / "adapter_model.safetensors"
+    mlx_w = path / "adapters.safetensors"
+    if not peft_w.exists() and mlx_w.exists():
+        return mlx_w
+    return peft_w
+
+
 def _inputs(paths: list[Path]):
     """A standalone weights file can optionally be followed by its config."""
     files = []
     for path in paths:
         if path.name == "adapter_config.json" and files and files[-1][1] is None:
-            files[-1] = (files[-1][0], path)
+            files[-1] = (files[-1][0], path, False)
         elif path.suffix == ".safetensors":
-            files.append((path, None))
+            files.append((path, None, False))
         else:
-            files.append((path / "adapter_model.safetensors", path / "adapter_config.json"))
-    for weights, config in files:
-        label = weights.parent.name if weights.name == "adapter_model.safetensors" else weights.name
-        yield label or str(weights), weights, config or weights.with_name("adapter_config.json")
+            files.append((_resolve_dir_weights(path), path / "adapter_config.json", True))
+    for weights, config, from_dir in files:
+        label = (
+            weights.parent.name
+            if weights.name in ("adapter_model.safetensors", "adapters.safetensors")
+            else weights.name
+        )
+        yield label or str(weights), weights, config or weights.with_name("adapter_config.json"), from_dir
 
 
 def _inspect(label: str, weights: Path, config_path: Path, plan_path: Path | None,
-             expected_rank: int | None, checks: list[_Check]) -> _Adapter | None:
+             expected_rank: int | None, checks: list[_Check], *, from_dir: bool = False) -> _Adapter | None:
     integrity = _check("AD001", label)
     checks.append(integrity)
     current = integrity
     try:
+        if from_dir:
+            peft_w = weights.parent / "adapter_model.safetensors"
+            mlx_w = weights.parent / "adapters.safetensors"
+            if peft_w.exists() and mlx_w.exists():
+                raise ValueError(
+                    "ambiguous adapter directory: contains both adapter_model.safetensors and adapters.safetensors"
+                )
         config_bytes = config_path.read_bytes()
         config = _object(config_bytes)
-        rank = config.get("r")
-        if type(rank) is not int or rank <= 0:
-            raise ValueError("config r must be a positive integer")
-        integrity["rank"] = rank
-        if config.get("peft_type", "LORA") != "LORA" or any(
-            config.get(k) for k in ("rank_pattern", "alpha_pattern", "use_dora")
-        ):
-            raise ValueError("only uniform-rank, uniform-scale LoRA is supported")
-        pairs = _read_pairs(weights, rank)
-        integrity["modules"] = len(pairs)
-        integrity["dtypes"] = sorted({t.dtype for pair in pairs.values() for t in pair})
-        if expected_rank is not None and expected_rank != rank:
-            _issue(integrity, f"expected rank {expected_rank}, found {rank}")
+        has_peft_r = "r" in config
+        has_mlx_params = "lora_parameters" in config or "fine_tune_type" in config
+        if has_peft_r and has_mlx_params:
+            raise ValueError("ambiguous adapter_config.json: mixes PEFT r with MLX lora_parameters")
 
-        current = _check("AD002", label, adapter_sha256=sha256_file(weights),
-                         config_sha256=hashlib.sha256(config_bytes).hexdigest())
-        checks.append(current)
-        alpha = config.get("lora_alpha")
-        rs = config.get("use_rslora", False)
-        if type(alpha) not in (int, float) or not math.isfinite(alpha) or alpha <= 0:
-            raise ValueError("lora_alpha must be finite and positive")
-        if type(rs) is not bool:
-            raise ValueError("use_rslora must be boolean")
-        scale = alpha / (math.sqrt(rank) if rs else rank)
-        current.update(lora_alpha=alpha, use_rslora=rs, effective_scale=scale)
+        adapter_format = "mlx_lora" if has_mlx_params else "peft"
+        integrity["adapter_format"] = adapter_format
+
+        if adapter_format == "mlx_lora":
+            ft_type = config.get("fine_tune_type", "lora")
+            if ft_type != "lora":
+                raise ValueError(f"unsupported MLX fine_tune_type {ft_type!r}; only 'lora' is supported")
+            lp = config.get("lora_parameters")
+            if not isinstance(lp, dict):
+                raise ValueError("MLX lora_parameters must be a JSON object")
+            if any(lp.get(k) for k in ("rank_pattern", "alpha_pattern", "use_dora")):
+                raise ValueError("only uniform-rank, uniform-scale LoRA is supported")
+            rank = lp.get("rank")
+            if type(rank) is not int or rank <= 0:
+                raise ValueError("MLX lora_parameters.rank must be a positive integer")
+            if "num_layers" in config:
+                nl = config["num_layers"]
+                if type(nl) is not int or (nl <= 0 and nl != -1):
+                    raise ValueError("MLX num_layers must be a positive integer or -1")
+            integrity["rank"] = rank
+            pairs = _read_pairs(weights, rank, adapter_format="mlx_lora")
+            integrity["modules"] = len(pairs)
+            integrity["dtypes"] = sorted({t.dtype for pair in pairs.values() for t in pair})
+            if expected_rank is not None and expected_rank != rank:
+                _issue(integrity, f"expected rank {expected_rank}, found {rank}")
+
+            current = _check("AD002", label, adapter_format=adapter_format,
+                             adapter_sha256=sha256_file(weights),
+                             config_sha256=hashlib.sha256(config_bytes).hexdigest())
+            checks.append(current)
+            raw_scale = lp.get("scale")
+            if type(raw_scale) not in (int, float) or not math.isfinite(raw_scale) or raw_scale <= 0:
+                raise ValueError("MLX lora_parameters.scale must be finite and positive")
+            alpha = None
+            rs = False
+            scale = float(raw_scale)
+            current.update(lora_alpha=alpha, use_rslora=rs, effective_scale=scale)
+        else:
+            rank = config.get("r")
+            if type(rank) is not int or rank <= 0:
+                raise ValueError("config r must be a positive integer")
+            integrity["rank"] = rank
+            if config.get("peft_type", "LORA") != "LORA" or any(
+                config.get(k) for k in ("rank_pattern", "alpha_pattern", "use_dora")
+            ):
+                raise ValueError("only uniform-rank, uniform-scale LoRA is supported")
+            pairs = _read_pairs(weights, rank, adapter_format="peft")
+            integrity["modules"] = len(pairs)
+            integrity["dtypes"] = sorted({t.dtype for pair in pairs.values() for t in pair})
+            if expected_rank is not None and expected_rank != rank:
+                _issue(integrity, f"expected rank {expected_rank}, found {rank}")
+
+            current = _check("AD002", label, adapter_format=adapter_format,
+                             adapter_sha256=sha256_file(weights),
+                             config_sha256=hashlib.sha256(config_bytes).hexdigest())
+            checks.append(current)
+            alpha = config.get("lora_alpha")
+            rs = config.get("use_rslora", False)
+            if type(alpha) not in (int, float) or not math.isfinite(alpha) or alpha <= 0:
+                raise ValueError("lora_alpha must be finite and positive")
+            if type(rs) is not bool:
+                raise ValueError("use_rslora must be boolean")
+            scale = alpha / (math.sqrt(rank) if rs else rank)
+            current.update(lora_alpha=alpha, use_rslora=rs, effective_scale=scale)
+
         plan = _object(plan_path.read_bytes()) if plan_path else {}
-        base = _text(config, "base_model_name_or_path")
+        config_model = _text(config, "model") if adapter_format == "mlx_lora" else None
+        base = _text(config, "base_model_name_or_path") or config_model
         for key in ("base_model_name_or_path", "base_model"):
             declared = _text(plan, key)
             if base and declared and base != declared:
@@ -244,9 +329,37 @@ def _inspect(label: str, weights: Path, config_path: Path, plan_path: Path | Non
             _issue(current, "plan base_revision disagrees with config revision")
         revision = revision or declared_rev
         repo, rev = _text(plan, "mlx_repo"), _text(plan, "mlx_rev")
+        if adapter_format == "mlx_lora" and config_model and repo and config_model != repo:
+            _issue(current, f"plan mlx_repo={repo!r} disagrees with config model={config_model!r}")
+        repo = repo or config_model
         current.update(base_model_name_or_path=base, revision=revision, mlx_repo=repo, mlx_rev=rev)
         if not base and not (repo and rev):
             _issue(current, "missing base_model_name_or_path and no pinned plan base", "WARN")
+
+        if "adapter_format" in plan:
+            declared_fmt = _text(plan, "adapter_format")
+            allowed = ("mlx_lora",) if adapter_format == "mlx_lora" else ("peft", "peft_fuse")
+            if declared_fmt not in allowed:
+                _issue(current, f"plan adapter_format={declared_fmt!r} disagrees with {adapter_format!r}")
+        if "adapter_filename" in plan:
+            declared_fname = _text(plan, "adapter_filename")
+            if declared_fname and weights.name != declared_fname:
+                _issue(current, f"plan adapter_filename={declared_fname!r} disagrees with {weights.name!r}")
+        if "num_layers" in plan and "num_layers" in config:
+            if type(plan["num_layers"]) is not int or plan["num_layers"] != config["num_layers"]:
+                _issue(current, f"plan num_layers={plan['num_layers']!r} disagrees with config {config['num_layers']!r}")
+        if "lora_parameters" in plan:
+            plan_lp = plan["lora_parameters"]
+            if not isinstance(plan_lp, dict):
+                _issue(current, "plan lora_parameters must be an object")
+            else:
+                if "rank" in plan_lp and (type(plan_lp["rank"]) is not int or plan_lp["rank"] != rank):
+                    _issue(integrity, f"plan lora_parameters.rank={plan_lp['rank']!r} disagrees with rank {rank}")
+                if "scale" in plan_lp and (
+                    type(plan_lp["scale"]) not in (float, int)
+                    or not math.isclose(plan_lp["scale"], scale, rel_tol=1e-9)
+                ):
+                    _issue(current, f"plan lora_parameters.scale={plan_lp['scale']!r} disagrees with effective scale {scale}")
 
         for key in ("rank", "r"):
             if key in plan and (type(plan[key]) is not int or plan[key] != rank):
@@ -260,8 +373,9 @@ def _inspect(label: str, weights: Path, config_path: Path, plan_path: Path | Non
             "config_sha256": current["config_sha256"],
             "adapter_config_sha256": current["config_sha256"],
             "adapter_bytes": weights.stat().st_size, "n_factor_pairs": len(pairs),
-            "lora_alpha": alpha,
         }
+        if alpha is not None:
+            expected["lora_alpha"] = alpha
         for key, actual in expected.items():
             if key in plan and (type(plan[key]) is bool or plan[key] != actual):
                 _issue(current, f"plan {key} mismatch (actual {actual})")
@@ -270,19 +384,25 @@ def _inspect(label: str, weights: Path, config_path: Path, plan_path: Path | Non
         if plan_path and not (plan.keys() & (expected.keys() | {
             "targets", "rank", "r", "scale", "effective_scale", "base_model",
             "base_model_name_or_path", "base_revision", "mlx_repo", "mlx_rev",
+            "adapter_format", "adapter_filename", "num_layers", "lora_parameters", "lora_alpha",
         })):
             _issue(current, "merge plan contains no recognized checks")
-        return _Adapter(weights, pairs, rank, scale, base, revision, repo, rev, plan.get("targets"))
+        return _Adapter(weights, pairs, rank, scale, adapter_format, base, revision, repo, rev, plan.get("targets"))
     except (OSError, ValueError, OverflowError, RecursionError) as exc:
         _issue(current, str(exc))
         return None
 
 
-def _vectors(stream: BinaryIO, pair: tuple[_Tensor, _Tensor]):
+def _vectors(stream: BinaryIO, pair: tuple[_Tensor, _Tensor], adapter_format: str = "peft"):
     a, b = pair
-    # One vector pair per rank component: rows of A and columns of B.
     rows, cols = a.values(stream), b.values(stream)
-    return [(rows[i*a.cols:(i+1)*a.cols], cols[i::b.cols]) for i in range(a.rows)]
+    if adapter_format == "mlx_lora":
+        # MLX LoRALinear: delta = scale * (lora_b.T @ lora_a.T), with lora_a=(in, r), lora_b=(r, out).
+        # Rank component i uses column i of lora_a (len=in) and row i of lora_b (len=out).
+        return [(rows[i::a.cols], cols[i * b.cols:(i + 1) * b.cols]) for i in range(b.rows)]
+    # PEFT LoRA: delta = scale * (lora_B @ lora_A), with lora_A=(r, in), lora_B=(out, r).
+    # One vector pair per rank component: rows of A and columns of B.
+    return [(rows[i * a.cols:(i + 1) * a.cols], cols[i::b.cols]) for i in range(a.rows)]
 
 
 def _inner(left, right) -> float:
@@ -298,7 +418,8 @@ def _geometry(left: _Adapter, right: _Adapter) -> dict:
     squares_l, squares_r, products, cosines = [], [], [], []
     with left.weights.open("rb") as f, right.weights.open("rb") as g:
         for name in left.pairs:
-            x, y = _vectors(f, left.pairs[name]), _vectors(g, right.pairs[name])
+            x = _vectors(f, left.pairs[name], left.adapter_format)
+            y = _vectors(g, right.pairs[name], right.adapter_format)
             xx = max(_inner(x, x), 0.0) * left.scale ** 2
             yy = max(_inner(y, y), 0.0) * right.scale ** 2
             xy = _inner(x, y) * left.scale * right.scale
@@ -321,6 +442,8 @@ def _geometry(left: _Adapter, right: _Adapter) -> dict:
 
 def _compare(left: _Adapter, right: _Adapter, name: str) -> _Check:
     check = _check("AD003", name)
+    if left.adapter_format != right.adapter_format:
+        _issue(check, f"different adapter formats ({left.adapter_format} vs {right.adapter_format})")
     for key in ("base", "revision", "mlx_repo", "mlx_rev", "targets"):
         a, b = getattr(left, key), getattr(right, key)
         if a and b and a != b:
@@ -336,7 +459,7 @@ def _compare(left: _Adapter, right: _Adapter, name: str) -> _Check:
     else:
         for key, (a, b) in left.pairs.items():
             c, d = right.pairs[key]
-            if a.cols != c.cols or b.rows != d.rows:
+            if _io_dims(left.adapter_format, a, b) != _io_dims(right.adapter_format, c, d):
                 _issue(check, f"{key}: different input or output dimensions")
                 break
     if check["severity"] != "FAIL":
@@ -405,23 +528,29 @@ def perturb_adapter(
         raise ValueError(f"seed must be an integer, got {seed!r}")
 
     if config_path is not None:
-        src_weights = source / "adapter_model.safetensors" if source.is_dir() else source
+        from_dir = source.is_dir()
+        src_weights = _resolve_dir_weights(source) if from_dir else source
         src_config = config_path
-        label = src_weights.parent.name if src_weights.name == "adapter_model.safetensors" else src_weights.name
+        label = (
+            src_weights.parent.name
+            if src_weights.name in ("adapter_model.safetensors", "adapters.safetensors")
+            else src_weights.name
+        )
     else:
         inputs = list(_inputs([source]))
         if len(inputs) != 1:
             raise ValueError("supply exactly one source adapter")
-        label, src_weights, src_config = inputs[0]
+        label, src_weights, src_config, from_dir = inputs[0]
 
     checks: list[_Check] = []
-    adapter = _inspect(label, src_weights, src_config, merge_plan, expected_rank, checks)
+    adapter = _inspect(label, src_weights, src_config, merge_plan, expected_rank, checks, from_dir=from_dir)
     src_status = max((c["severity"] for c in checks), key=("PASS", "WARN", "FAIL").index)
     if adapter is None or src_status == "FAIL" or (strict and src_status == "WARN"):
         issues = [msg for c in checks for msg in c["issues"]]
         raise ValueError(f"source adapter failed pre-flight validation ({src_status}): {'; '.join(issues)}")
 
-    dst_weights = out_dir / "adapter_model.safetensors"
+    weights_filename = "adapters.safetensors" if adapter.adapter_format == "mlx_lora" else "adapter_model.safetensors"
+    dst_weights = out_dir / weights_filename
     dst_config = out_dir / "adapter_config.json"
     if dst_weights.resolve() == src_weights.resolve() or dst_config.resolve() == src_config.resolve():
         raise ValueError("output directory must differ from source adapter directory")
@@ -490,6 +619,7 @@ def perturb_adapter(
         "output_dir": str(out_dir),
         "output_weights": str(dst_weights),
         "output_config": str(dst_config),
+        "adapter_format": adapter.adapter_format,
         "source_status": src_status,
         "lam": float(lam),
         "seed": seed,
@@ -578,9 +708,9 @@ def check_adapters(paths: list[Path], *, merge_plans: list[Path] | None = None,
         raise ValueError("supply at least one adapter and at most one plan per adapter")
     checks: list[_Check] = []
     adapters = []
-    for i, (label, weights, config) in enumerate(inputs):
+    for i, (label, weights, config, from_dir) in enumerate(inputs):
         plan = plans[i] if i < len(plans) else None
-        adapter = _inspect(label, weights, config, plan, expected_rank, checks)
+        adapter = _inspect(label, weights, config, plan, expected_rank, checks, from_dir=from_dir)
         if adapter:
             adapters.append((label, adapter))
     for (a, left), (b, right) in combinations(adapters, 2):

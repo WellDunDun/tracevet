@@ -16,7 +16,7 @@ Observability tools log your traces. Training and eval runners execute whatever 
 
 - **Pure Python 3.10+ stdlib** — zero runtime dependencies. Adapter comparison time depends on tensor sizes and ranks.
 - **Universal loaders + local harness ingestion** — JSONL/JSON, OpenAI/Tinker chat SFT, OpenTelemetry OTLP (`resourceSpans`), Langfuse/LangSmith exports, plus native **Claude Code (`~/.claude/projects`)** and **Codex CLI (`~/.codex/sessions`)** ingestion with automatic home-path redaction.
-- **Project-specific enforcement (`v0.4.0`)** — `.tracevet.json` config, SHA-256 content-hashed `tracevet gate` receipts, lineage/group disjointness (`TL004`), temporal/causal timestamp leakage auditing (`TL007`), PEFT LoRA integrity/geometry checks (`adapter-check`, `AD001`–`AD003`) & deterministic norm-matched perturbation sweeps (`adapter-perturb`), `tracevet.require_gate()` Python guard, fast `<50ms` `PreToolUse` hooks for **Claude Code** & **Antigravity**, Git `pre-commit` / `.pre-commit-hooks.yaml`, and portable agent skills (`skills/tracevet` & `skills/tracevet-setup`).
+- **Project-specific enforcement (`v0.4.0`)** — `.tracevet.json` config, SHA-256 content-hashed `tracevet gate` receipts, lineage/group disjointness (`TL004`), temporal/causal timestamp leakage auditing (`TL007`), PEFT & MLX-LoRA (`mlx-lm`) integrity/geometry checks (`adapter-check`, `AD001`–`AD003`) & deterministic norm-matched perturbation sweeps (`adapter-perturb`), `tracevet.require_gate()` Python guard, fast `<50ms` `PreToolUse` hooks for **Claude Code** & **Antigravity**, Git `pre-commit` / `.pre-commit-hooks.yaml`, and portable agent skills (`skills/tracevet` & `skills/tracevet-setup`).
 - **Zero lock-in** — lint-gated export to Promptfoo YAML, Tinker SFT JSONL (+ SHA-256 manifest), or 5-control qualification scaffolds.
 
 ---
@@ -161,7 +161,7 @@ tracevet adapter-check adapters/a --compare adapters/b --json-out comparison.jso
 tracevet adapter-check adapters/a adapters/b --merge-plan a.json --merge-plan b.json
 ```
 
-Pass a PEFT directory or a `.safetensors` file. TraceVet finds `adapter_config.json` beside the weights or accepts it as the next argument. TraceVet reads ordinary linear LoRA factors with uniform rank and scale. It needs no model download or GPU.
+Pass a PEFT directory (`adapter_model.safetensors`), a native `mlx-lm` directory (`adapters.safetensors` + `lora_parameters`), or a `.safetensors` file. TraceVet finds `adapter_config.json` beside the weights or accepts it as the next argument. TraceVet reads ordinary linear LoRA factors with uniform rank and scale (including transposed `mlx_lora` `lora_a`/`lora_b` layout). It needs no model download or GPU.
 
 - **AD001** checks safetensors offsets, finite F32/F16/BF16 values, matching A/B pairs, and each inner dimension against `r`, the expected rank and any plan rank.
 - **AD002** hashes both files with SHA-256 and checks `lora_alpha / r` (or `lora_alpha / sqrt(r)` for rsLoRA). A missing base name warns unless the plan supplies a base or pins `mlx_repo` and `mlx_rev`.
@@ -180,7 +180,7 @@ tracevet adapter-perturb adapters/a -o /tmp/a_sweep \
   --lam 0.001 0.01 0.1 --seed 0 1 2 --json-out sweep.json
 ```
 
-Generates PEFT-loadable perturbed copies of a uniform-rank LoRA adapter using pure Python stdlib (zero GPU or ML framework required) by blending every factor tensor $T$ with per-tensor SHA-256-seeded Gaussian noise $R$ matched to $\|R\|_F = \|T\|_F$: $T(\lambda) = (1-\lambda)T + \lambda R$.
+Generates PEFT- or `mlx-lm`-loadable perturbed copies of a uniform-rank LoRA adapter using pure Python stdlib (zero GPU or ML framework required) by blending every factor tensor $T$ with per-tensor SHA-256-seeded Gaussian noise $R$ matched to $\|R\|_F = \|T\|_F$: $T(\lambda) = (1-\lambda)T + \lambda R$.
 
 - Pre-flight validates the source adapter (`AD001`/`AD002`) before writing any file (use `--strict` to also reject provenance warnings).
 - Supports `F32`, `F16`, and `BF16`, checks round-trip finiteness after repacking, refuses to clobber the source directory or existing outputs without `--overwrite`, and optionally reports exact scaled-update `AD003` cosine (`--cosine`).

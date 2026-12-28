@@ -331,3 +331,138 @@ class TestAdapters(unittest.TestCase):
             )
         self.assertEqual(rc, 0)
         self.assertEqual(check_adapters([self.a, standalone_out])["overall_status"], "PASS")
+
+
+def write_mlx_adapter(path, modules=LEFT, dtype="F32", edit=None, **overrides):
+    """Write a native mlx-lm LoRA adapter (adapters.safetensors + lora_parameters).
+
+    `modules` uses the same PEFT-oriented (A=(r, in), B=(out, r)) test fixtures and
+    transposes them to MLX layout: lora_a=(in, r), lora_b=(r, out), where
+    delta = scale * (lora_b.T @ lora_a.T) == scale * (B @ A).
+    """
+    path.mkdir(exist_ok=True)
+    config = dict(
+        model="mlx-community/example-4bit",
+        fine_tune_type="lora",
+        num_layers=2,
+        lora_parameters=dict(rank=2, dropout=0.0, scale=2.0),
+    )
+    config.update(overrides)
+    (path / "adapter_config.json").write_text(json.dumps(config), encoding="utf-8")
+    header = {}
+    body = bytearray()
+    for module, (a_peft, b_peft) in modules.items():
+        lora_a = [list(col) for col in zip(*a_peft)]  # (in, r)
+        lora_b = [list(col) for col in zip(*b_peft)]  # (r, out)
+        for side, matrix in (("a", lora_a), ("b", lora_b)):
+            start = len(body)
+            for row in matrix:
+                for value in row:
+                    raw = struct.pack("<e" if dtype == "F16" else "<f", value)
+                    body.extend(raw[2:] if dtype == "BF16" else raw)
+            header[f"{module}.lora_{side}"] = dict(
+                dtype=dtype, shape=[len(matrix), len(matrix[0])], data_offsets=[start, len(body)]
+            )
+    if edit:
+        edit(header)
+    data = json.dumps(header).encode()
+    data += b" " * (-len(data) % 8)
+    (path / "adapters.safetensors").write_bytes(struct.pack("<Q", len(data)) + data + body)
+    return path
+
+
+class TestMlxLoraAdapters(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.a = write_mlx_adapter(self.root / "mlx_a")
+        self.b = self.root / "mlx_b"
+        self.plan = self.root / "mlx_plan.json"
+
+    def test_mlx_clean_plan_and_geometry_matches_dense_products(self):
+        for dtype in ("F32", "F16", "BF16"):
+            with self.subTest(dtype=dtype):
+                a_dir = write_mlx_adapter(self.root / f"a_{dtype}", LEFT, dtype, lora_parameters=dict(rank=2, scale=4.0))
+                b_dir = write_mlx_adapter(self.root / f"b_{dtype}", RIGHT, dtype, lora_parameters=dict(rank=2, scale=1.5))
+                w_a = a_dir / "adapters.safetensors"
+                plan_a = self.root / f"plan_{dtype}.json"
+                plan_a.write_text(
+                    json.dumps(
+                        dict(
+                            adapter_format="mlx_lora",
+                            adapter_filename="adapters.safetensors",
+                            mlx_repo="mlx-community/example-4bit",
+                            num_layers=2,
+                            lora_parameters=dict(rank=2, scale=4.0),
+                            adapter_sha256=hashlib.sha256(w_a.read_bytes()).hexdigest(),
+                            adapter_bytes=w_a.stat().st_size,
+                        )
+                    ),
+                    encoding="utf-8",
+                )
+                report = check_adapters([a_dir, b_dir], merge_plans=[plan_a], expected_rank=2)
+                self.assertEqual(report["checks"][0]["adapter_format"], "mlx_lora")
+                self.assertEqual(report["checks"][0]["severity"], "PASS")
+                self.assertEqual(report["checks"][1]["severity"], "PASS")
+                metrics = report["checks"][-1]
+                self.assertEqual((metrics["rule"], metrics["severity"]), ("AD003", "WARN"))  # different scales
+                x, y, cosines = [], [], []
+                for key in LEFT:
+                    da = dense(LEFT[key], 4.0)
+                    db = dense(RIGHT[key], 1.5)
+                    x.extend(da)
+                    y.extend(db)
+                    cosines.append(cosine(da, db))
+                midpoint = math.hypot(*[(u + v) / 2 for u, v in zip(x, y)])
+                self.assertAlmostEqual(metrics["global_cosine"], cosine(x, y), places=5)
+                self.assertAlmostEqual(metrics["median_module_cosine"], statistics.median(cosines), places=5)
+                self.assertAlmostEqual(metrics["midpoint_norm"], midpoint, places=4)
+                for i, values in enumerate((x, y)):
+                    self.assertAlmostEqual(metrics["frobenius_norms"][i], math.hypot(*values), places=4)
+
+    def test_mlx_fail_closed_guards(self):
+        # Unsupported fine_tune_type
+        bad_ft = write_mlx_adapter(self.root / "bad_ft", fine_tune_type="dora")
+        self.assertEqual(check_adapters([bad_ft])["overall_status"], "FAIL")
+
+        # Ambiguous config mixing PEFT r and MLX lora_parameters
+        mixed = write_mlx_adapter(self.root / "mixed", r=2)
+        self.assertEqual(check_adapters([mixed])["overall_status"], "FAIL")
+
+        # Ambiguous directory containing both adapter_model.safetensors and adapters.safetensors
+        ambig = write_mlx_adapter(self.root / "ambig")
+        (ambig / "adapter_model.safetensors").write_bytes((ambig / "adapters.safetensors").read_bytes())
+        self.assertEqual(check_adapters([ambig])["overall_status"], "FAIL")
+
+        # Plan mismatch on mlx_repo, num_layers, lora_parameters.scale, adapter_format
+        for bad_plan in (
+            dict(adapter_format="peft_fuse"),
+            dict(adapter_format="mlx_lora", mlx_repo="other/model"),
+            dict(adapter_format="mlx_lora", num_layers=16),
+            dict(adapter_format="mlx_lora", lora_parameters=dict(rank=2, scale=16.0)),
+            dict(adapter_format="mlx_lora", adapter_filename="adapter_model.safetensors"),
+        ):
+            self.plan.write_text(json.dumps(bad_plan), encoding="utf-8")
+            self.assertEqual(check_adapters([self.a], merge_plans=[self.plan])["overall_status"], "FAIL")
+
+        # Cross-format comparison fails closed
+        peft_dir = write_adapter(self.root / "peft_dir", base_model_name_or_path="mlx-community/example-4bit")
+        comp = check_adapters([self.a, peft_dir])["checks"][-1]
+        self.assertEqual((comp["rule"], comp["severity"]), ("AD003", "FAIL"))
+
+    def test_mlx_perturb_preserves_format_and_passes_check(self):
+        out_dir = self.root / "mlx_pert"
+        res = perturb_adapter(self.a, out_dir, lam=0.1, seed=7, compute_cosine=True, strict=True)
+        self.assertEqual(res["adapter_format"], "mlx_lora")
+        self.assertEqual(Path(res["output_weights"]).name, "adapters.safetensors")
+        self.assertTrue((out_dir / "adapters.safetensors").is_file())
+        self.assertFalse((out_dir / "adapter_model.safetensors").exists())
+        self.assertGreater(res["global_cosine"], 0.5)
+        self.assertEqual(check_adapters([self.a, out_dir])["overall_status"], "PASS")
+
+        # CLI smoke check on MLX adapter directory
+        with redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(main(["adapter-check", str(self.a), "--compare", str(out_dir), "--strict"]), 0)
+        self.assertIn("format=mlx_lora", stdout.getvalue())
+        self.assertIn("alpha=n/a effective_scale=2.0", stdout.getvalue())
