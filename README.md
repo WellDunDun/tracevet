@@ -16,7 +16,7 @@ Observability tools log your traces. Training and eval runners execute whatever 
 
 - **Pure Python 3.10+ stdlib** — zero runtime dependencies. Adapter comparison time depends on tensor sizes and ranks.
 - **Universal loaders + local harness ingestion** — JSONL/JSON, OpenAI/Tinker chat SFT, OpenTelemetry OTLP (`resourceSpans`), Langfuse/LangSmith exports, plus native **Claude Code (`~/.claude/projects`)** and **Codex CLI (`~/.codex/sessions`)** ingestion with automatic home-path redaction.
-- **Project-specific enforcement (`v0.3.0`)** — `.tracevet.json` config, SHA-256 content-hashed `tracevet gate` receipts, lineage/group disjointness (`TL004`), temporal/causal timestamp leakage auditing (`TL007`), `tracevet.require_gate()` Python guard, fast `<50ms` `PreToolUse` hooks for **Claude Code** & **Antigravity**, Git `pre-commit` / `.pre-commit-hooks.yaml`, and portable agent skills (`skills/tracevet` & `skills/tracevet-setup`).
+- **Project-specific enforcement (`v0.4.0`)** — `.tracevet.json` config, SHA-256 content-hashed `tracevet gate` receipts, lineage/group disjointness (`TL004`), temporal/causal timestamp leakage auditing (`TL007`), PEFT LoRA integrity/geometry checks (`adapter-check`, `AD001`–`AD003`) & deterministic norm-matched perturbation sweeps (`adapter-perturb`), `tracevet.require_gate()` Python guard, fast `<50ms` `PreToolUse` hooks for **Claude Code** & **Antigravity**, Git `pre-commit` / `.pre-commit-hooks.yaml`, and portable agent skills (`skills/tracevet` & `skills/tracevet-setup`).
 - **Zero lock-in** — lint-gated export to Promptfoo YAML, Tinker SFT JSONL (+ SHA-256 manifest), or 5-control qualification scaffolds.
 
 ---
@@ -89,7 +89,7 @@ Add `tracevet` directly to `.pre-commit-config.yaml`:
 
 ```yaml
 - repo: https://github.com/WellDunDun/tracevet
-  rev: v0.3.0
+  rev: v0.4.0
   hooks:
     - id: tracevet-lint
     - id: tracevet-gate
@@ -161,6 +161,23 @@ Pass a PEFT directory or a `.safetensors` file. TraceVet finds `adapter_config.j
 - **AD003** compares every pair. Conflicting bases, target maps or input/output shapes fail. Different ranks or scales warn. For compatible dimensions, the report gives Frobenius norms of the scaled updates, global and median per-module cosine, and the norm of their 50/50 mean. Multiply each adapter alone by its reported midpoint ratio to match the blend’s norm. Zero denominators are undefined and excluded from the median. Geometry cannot establish behavioral parity.
 
 Repeat `--merge-plan` in input order, starting with the first adapter. Each JSON object can declare `rank`, `scale`, `base_model`, `base_revision`, `adapter_sha256`, `config_sha256`, `adapter_bytes`, `n_factor_pairs` and packed `targets` (projection names mapped to lists of `{a, b, start}` slices). A mismatch exits 1. With `--strict`, warnings also exit 1.
+
+### LoRA perturbation-basin sweeps (`tracevet adapter-perturb`)
+
+```bash
+# Single deterministic norm-matched perturbation
+tracevet adapter-perturb adapters/a -o /tmp/a_lam001 --lam 0.01 --seed 0 --cosine
+
+# Multi-lambda / multi-seed basin sweep with JSON manifest
+tracevet adapter-perturb adapters/a -o /tmp/a_sweep \
+  --lam 0.001 0.01 0.1 --seed 0 1 2 --json-out sweep.json
+```
+
+Generates PEFT-loadable perturbed copies of a uniform-rank LoRA adapter using pure Python stdlib (zero GPU or ML framework required) by blending every factor tensor $T$ with per-tensor SHA-256-seeded Gaussian noise $R$ matched to $\|R\|_F = \|T\|_F$: $T(\lambda) = (1-\lambda)T + \lambda R$.
+
+- Pre-flight validates the source adapter (`AD001`/`AD002`) before writing any file (use `--strict` to also reject provenance warnings).
+- Supports `F32`, `F16`, and `BF16`, checks round-trip finiteness after repacking, refuses to clobber the source directory or existing outputs without `--overwrite`, and optionally reports exact scaled-update `AD003` cosine (`--cosine`).
+- Useful for measuring adapter decision-basin width and quantization headroom (`arXiv:2612.41432` Appendix E) before shipping quantized or merged checkpoints.
 
 ---
 

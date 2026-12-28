@@ -1,4 +1,4 @@
-"""CLI entrypoint for `tracevet` (`adapter-check`, `lint`, `scrub`, `qualify`, `ingest`, `compile`, `init`, `gate`, `hook-guard`, `lint-staged`)."""
+"""CLI entrypoint for `tracevet` (`adapter-check`, `adapter-perturb`, `lint`, `scrub`, `qualify`, `ingest`, `compile`, `init`, `gate`, `hook-guard`, `lint-staged`)."""
 
 from __future__ import annotations
 
@@ -27,7 +27,12 @@ from .qualifier import (
     qualify_verifier,
     run_command_verifier,
 )
-from .reporters import render_adapter_terminal, render_lint_terminal, render_qualify_terminal
+from .reporters import (
+    render_adapter_terminal,
+    render_lint_terminal,
+    render_perturb_terminal,
+    render_qualify_terminal,
+)
 from .scrubber import scrub_dataset
 
 
@@ -56,6 +61,22 @@ def build_parser() -> argparse.ArgumentParser:
     adapter.add_argument("--expected-rank", type=int, help="Require this rank for every adapter")
     adapter.add_argument("--json-out", type=Path, help="Write JSON report to path")
     adapter.add_argument("--strict", action="store_true", help="Exit non-zero on WARN as well as FAIL")
+
+    perturb = sub.add_parser(
+        "adapter-perturb",
+        help="Generate deterministic norm-matched Gaussian-perturbed LoRA copies for basin-width / stability probes",
+    )
+    perturb.add_argument("adapter", type=Path, help="Source PEFT adapter directory or .safetensors file")
+    perturb.add_argument("--config", type=Path, default=None, help="Explicit adapter_config.json path when source is a standalone .safetensors file")
+    perturb.add_argument("-o", "--out", type=Path, required=True, help="Output directory (single variant) or root directory (multi-lam/seed sweep)")
+    perturb.add_argument("--lam", type=float, nargs="+", required=True, help="Perturbation fraction(s) in [0, 1] for T(lam) = (1 - lam) * T + lam * R")
+    perturb.add_argument("--seed", type=int, nargs="+", default=[0], help="Random seed(s) for deterministic Gaussian draws (default: 0)")
+    perturb.add_argument("--expected-rank", type=int, default=None, help="Require this rank on the source adapter")
+    perturb.add_argument("--merge-plan", type=Path, default=None, help="Optional merge plan JSON to validate source provenance/hashes before perturbing")
+    perturb.add_argument("--cosine", action="store_true", help="Also compute exact scaled-update AD003 cosine vs. source")
+    perturb.add_argument("--overwrite", action="store_true", help="Allow overwriting existing files in --out")
+    perturb.add_argument("--strict", action="store_true", help="Fail if source adapter emits AD001/AD002 warnings")
+    perturb.add_argument("--json-out", type=Path, default=None, help="Write perturbation manifest JSON to path")
 
     # scrub
     p_scrub = sub.add_parser("scrub", help="Deterministically scrub leaky ref tags, duplicates, and holdout overlaps with a SHA-256 receipt")
@@ -131,6 +152,31 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "adapter-perturb":
+        from .adapters import perturb_adapter_grid
+
+        try:
+            report = perturb_adapter_grid(
+                args.adapter,
+                args.out,
+                lambdas=args.lam,
+                seeds=args.seed,
+                config_path=args.config,
+                expected_rank=args.expected_rank,
+                merge_plan=args.merge_plan,
+                overwrite=args.overwrite,
+                compute_cosine=args.cosine,
+                strict=args.strict,
+            )
+        except ValueError as exc:
+            print(f"[FAIL] {exc}", file=sys.stderr)
+            return 1
+        print(render_perturb_terminal(report))
+        if args.json_out:
+            args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            print(f"\nSaved JSON manifest -> {args.json_out}")
+        return 0
 
     if args.command == "adapter-check":
         from .adapters import check_adapters

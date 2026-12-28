@@ -149,3 +149,22 @@ def render_adapter_terminal(report: dict[str, Any]) -> str:
                        "ratios: " + " / ".join(map(number, check["midpoint_norm_ratios"])))
         out.extend(f"  ! {message}" for message in check["issues"])
     return "\n".join(out)
+
+
+def render_perturb_terminal(report: dict[str, Any]) -> str:
+    out = [
+        f"TRACEVET :: ADAPTER PERTURB  [OK] ({report['count']} variant{'s' if report['count'] != 1 else ''})",
+        f"Source: {report['source']}",
+    ]
+    for run in report["runs"]:
+        cos_note = ""
+        if "global_cosine" in run:
+            cos_val = "undefined" if run["global_cosine"] is None else f"{run['global_cosine']:.8f}"
+            cos_note = f" global_cosine={cos_val}"
+        out.append(
+            f"[OK] lam={run['lam']:g} seed={run['seed']} -> {run['output_dir']}\n"
+            f"  rank={run['rank']} modules={run['modules']} dtypes={','.join(run['dtypes'])} "
+            f"rel_l2={run['relative_l2_change']:.6f}{cos_note}\n"
+            f"  output_sha256={run['output_sha256']}"
+        )
+    return "\n".join(out)

@@ -9,7 +9,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from tracevet.adapters import check_adapters
+from tracevet.adapters import check_adapters, perturb_adapter, perturb_adapter_grid
 from tracevet.cli import main
 
 
@@ -214,3 +214,120 @@ class TestAdapters(unittest.TestCase):
         self.assertIn("global cosine=1.00000000", stdout.getvalue())
         checks = json.loads(out.read_text())["checks"]
         self.assertEqual(sum(c["rule"] == "AD003" for c in checks), 3)
+
+    def test_perturb_lambda_zero_exact_identity(self):
+        dst = self.root / "p0"
+        res = perturb_adapter(self.a, dst, lam=0.0, seed=7, compute_cosine=True)
+        self.assertEqual(res["relative_l2_change"], 0.0)
+        self.assertAlmostEqual(res["global_cosine"], 1.0, places=6)
+        self.assertEqual(check_adapters([self.a, dst])["overall_status"], "PASS")
+
+    def test_perturb_deterministic_across_dtypes(self):
+        for dtype in ("F32", "F16", "BF16"):
+            with self.subTest(dtype=dtype):
+                src = write_adapter(self.root / f"src_{dtype}", LEFT, dtype)
+                out1 = self.root / f"out1_{dtype}"
+                out2 = self.root / f"out2_{dtype}"
+                out3 = self.root / f"out3_{dtype}"
+                r1 = perturb_adapter(src, out1, lam=0.1, seed=42, compute_cosine=True)
+                r2 = perturb_adapter(src, out2, lam=0.1, seed=42, compute_cosine=True)
+                r3 = perturb_adapter(src, out3, lam=0.1, seed=43, compute_cosine=True)
+                self.assertEqual(r1["output_sha256"], r2["output_sha256"])
+                self.assertNotEqual(r1["output_sha256"], r3["output_sha256"])
+                self.assertGreater(r1["relative_l2_change"], 0.05)
+                self.assertLess(r1["relative_l2_change"], 0.30)
+                self.assertGreater(r1["global_cosine"], 0.5)
+                self.assertEqual(check_adapters([src, out1])["overall_status"], "PASS")
+
+    def test_perturb_fail_closed_guards(self):
+        dst = self.root / "p_guard"
+        for bad_lam in (-0.1, 1.5, math.nan, math.inf, True):
+            with self.assertRaises(ValueError):
+                perturb_adapter(self.a, dst, lam=bad_lam, seed=0)
+        with self.assertRaises(ValueError):
+            perturb_adapter(self.a, dst, lam=0.1, seed=True)
+        with self.assertRaises(ValueError):
+            perturb_adapter(self.a, self.a, lam=0.1, seed=0)
+        perturb_adapter(self.a, dst, lam=0.05, seed=0)
+        with self.assertRaises(ValueError):
+            perturb_adapter(self.a, dst, lam=0.05, seed=1, overwrite=False)
+        res = perturb_adapter(self.a, dst, lam=0.05, seed=1, overwrite=True)
+        self.assertEqual(res["seed"], 1)
+
+        # Missing base provenance fails under strict=True
+        warn_src = write_adapter(self.root / "warn_src", base_model_name_or_path=None)
+        with self.assertRaises(ValueError):
+            perturb_adapter(warn_src, self.root / "warn_out", lam=0.01, seed=0, strict=True)
+        self.assertEqual(
+            perturb_adapter(warn_src, self.root / "warn_out", lam=0.01, seed=0, strict=False)["source_status"],
+            "WARN",
+        )
+
+    def test_perturb_grid_and_cli(self):
+        sweep_dir = self.root / "sweep"
+        manifest = self.root / "sweep.json"
+        with redirect_stdout(io.StringIO()) as stdout:
+            rc = main(
+                [
+                    "adapter-perturb",
+                    str(self.a),
+                    "-o",
+                    str(sweep_dir),
+                    "--lam",
+                    "0.0",
+                    "0.01",
+                    "0.1",
+                    "--seed",
+                    "0",
+                    "1",
+                    "--cosine",
+                    "--json-out",
+                    str(manifest),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("TRACEVET :: ADAPTER PERTURB  [OK] (6 variants)", stdout.getvalue())
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertEqual(data["count"], 6)
+        self.assertEqual(len({r["output_dir"] for r in data["runs"]}), 6)
+        for run in data["runs"]:
+            out_dir = Path(run["output_dir"])
+            self.assertEqual(check_adapters([self.a, out_dir])["overall_status"], "PASS")
+            if run["lam"] == 0.0:
+                self.assertEqual(run["relative_l2_change"], 0.0)
+                self.assertAlmostEqual(run["global_cosine"], 1.0, places=6)
+
+        # CLI returns exit code 1 on invalid lambda or duplicate grid entries
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                main(["adapter-perturb", str(self.a), "-o", str(self.root / "bad"), "--lam", "2.0"]),
+                1,
+            )
+            self.assertEqual(
+                main(["adapter-perturb", str(self.a), "-o", str(self.root / "dup"), "--lam", "0.01", "1e-2"]),
+                1,
+            )
+
+        # Standalone safetensors with non-standard config filename
+        standalone_w = self.root / "custom_weights.safetensors"
+        standalone_c = self.root / "custom_cfg.json"
+        standalone_w.write_bytes((self.a / "adapter_model.safetensors").read_bytes())
+        standalone_c.write_bytes((self.a / "adapter_config.json").read_bytes())
+        standalone_out = self.root / "standalone_out"
+        with redirect_stdout(io.StringIO()):
+            rc = main(
+                [
+                    "adapter-perturb",
+                    str(standalone_w),
+                    "--config",
+                    str(standalone_c),
+                    "-o",
+                    str(standalone_out),
+                    "--lam",
+                    "0.05",
+                    "--seed",
+                    "3",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(check_adapters([self.a, standalone_out])["overall_status"], "PASS")

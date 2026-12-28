@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import operator
+import random
 import re
 import statistics
 import struct
@@ -346,6 +347,226 @@ def _compare(left: _Adapter, right: _Adapter, name: str) -> _Check:
         except (OSError, ValueError, OverflowError) as exc:
             _issue(check, str(exc))
     return check
+
+
+def _pack_values(values: list[float] | tuple[float, ...], dtype: str, name: str) -> bytes:
+    if dtype == "BF16":
+        packed = struct.pack(f"<{len(values)}f", *values)
+        out = bytearray(2 * len(values))
+        out[0::2], out[1::2] = packed[2::4], packed[3::4]
+        raw = bytes(out)
+        expanded = bytearray(4 * len(values))
+        expanded[2::4], expanded[3::4] = raw[::2], raw[1::2]
+        roundtrip = struct.unpack(f"<{len(values)}f", expanded)
+    else:
+        code = "e" if dtype == "F16" else "f"
+        try:
+            raw = struct.pack(f"<{len(values)}{code}", *values)
+        except OverflowError as exc:
+            raise ValueError(f"{name}: perturbed weights overflow {dtype}") from exc
+        roundtrip = struct.unpack(f"<{len(values)}{code}", raw)
+    if not all(map(math.isfinite, roundtrip)):
+        raise ValueError(f"{name}: perturbed weights are non-finite in {dtype}")
+    return raw
+
+
+def _tensor_seed(seed: int, tensor_name: str) -> int:
+    digest = hashlib.sha256(f"{seed}:{tensor_name}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "little")
+
+
+def _format_lam_tag(lam: float) -> str:
+    return f"{lam:g}".replace(".", "p").replace("-", "m").replace("+", "")
+
+
+def perturb_adapter(
+    source: Path,
+    out_dir: Path,
+    *,
+    lam: float,
+    seed: int = 0,
+    config_path: Path | None = None,
+    expected_rank: int | None = None,
+    merge_plan: Path | None = None,
+    overwrite: bool = False,
+    compute_cosine: bool = False,
+    strict: bool = False,
+) -> dict:
+    """Create a deterministic, norm-matched Gaussian-perturbed copy of a LoRA adapter.
+
+    For every LoRA factor tensor T:
+        T(lam) = (1 - lam) * T + lam * R,   with ||R||_F == ||T||_F.
+
+    Validates the source adapter with AD001/AD002 before writing any output files.
+    """
+    if type(lam) is bool or not isinstance(lam, (int, float)) or not math.isfinite(lam) or not (0.0 <= lam <= 1.0):
+        raise ValueError(f"lam must be a finite number in [0, 1], got {lam!r}")
+    if type(seed) is bool or not isinstance(seed, int):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+
+    if config_path is not None:
+        src_weights = source / "adapter_model.safetensors" if source.is_dir() else source
+        src_config = config_path
+        label = src_weights.parent.name if src_weights.name == "adapter_model.safetensors" else src_weights.name
+    else:
+        inputs = list(_inputs([source]))
+        if len(inputs) != 1:
+            raise ValueError("supply exactly one source adapter")
+        label, src_weights, src_config = inputs[0]
+
+    checks: list[_Check] = []
+    adapter = _inspect(label, src_weights, src_config, merge_plan, expected_rank, checks)
+    src_status = max((c["severity"] for c in checks), key=("PASS", "WARN", "FAIL").index)
+    if adapter is None or src_status == "FAIL" or (strict and src_status == "WARN"):
+        issues = [msg for c in checks for msg in c["issues"]]
+        raise ValueError(f"source adapter failed pre-flight validation ({src_status}): {'; '.join(issues)}")
+
+    dst_weights = out_dir / "adapter_model.safetensors"
+    dst_config = out_dir / "adapter_config.json"
+    if dst_weights.resolve() == src_weights.resolve() or dst_config.resolve() == src_config.resolve():
+        raise ValueError("output directory must differ from source adapter directory")
+    if not overwrite and (dst_weights.exists() or dst_config.exists()):
+        raise ValueError(f"output already exists in {out_dir} (pass overwrite=True / --overwrite to replace)")
+
+    with src_weights.open("rb") as f:
+        header_len = int.from_bytes(f.read(8), "little")
+        header = _object(f.read(header_len))
+        meta = header.pop("__metadata__", None)
+
+    out_header: dict[str, Any] = {}
+    if meta is not None:
+        out_header["__metadata__"] = meta
+    body = bytearray()
+    total_orig_sq = 0.0
+    total_out_sq = 0.0
+    total_diff_sq = 0.0
+    tensors = sorted((t for pair in adapter.pairs.values() for t in pair), key=lambda t: t.name)
+
+    with src_weights.open("rb") as stream:
+        for tensor in tensors:
+            vals = tensor.values(stream)
+            norm_sq = math.fsum(v * v for v in vals)
+            total_orig_sq += norm_sq
+            if lam == 0.0 or norm_sq == 0.0:
+                out_vals: list[float] | tuple[float, ...] = vals
+            else:
+                rng = random.Random(_tensor_seed(seed, tensor.name))
+                noise = [rng.gauss(0.0, 1.0) for _ in range(len(vals))]
+                noise_sq = math.fsum(x * x for x in noise)
+                scale = math.sqrt(norm_sq / noise_sq) if noise_sq > 0.0 else 0.0
+                out_vals = [(1.0 - lam) * v + lam * scale * n for v, n in zip(vals, noise)]
+
+            raw = _pack_values(out_vals, tensor.dtype, tensor.name)
+            start = len(body)
+            body.extend(raw)
+            out_header[tensor.name] = {
+                "dtype": tensor.dtype,
+                "shape": [tensor.rows, tensor.cols],
+                "data_offsets": [start, len(body)],
+            }
+            # Measure post-quantization norms/drift on the exact bytes written.
+            if tensor.dtype == "BF16":
+                expanded = bytearray(2 * len(raw))
+                expanded[2::4], expanded[3::4] = raw[::2], raw[1::2]
+                rt = struct.unpack(f"<{len(vals)}f", expanded)
+            else:
+                code = "e" if tensor.dtype == "F16" else "f"
+                rt = struct.unpack(f"<{len(vals)}{code}", raw)
+            total_out_sq += math.fsum(v * v for v in rt)
+            total_diff_sq += math.fsum((a - b) ** 2 for a, b in zip(vals, rt))
+
+    header_bytes = json.dumps(out_header, separators=(",", ":")).encode("utf-8")
+    header_bytes += b" " * (-len(header_bytes) % 8)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dst_weights.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + body)
+    dst_config.write_bytes(src_config.read_bytes())
+
+    orig_norm = math.sqrt(total_orig_sq)
+    out_norm = math.sqrt(total_out_sq)
+    diff_norm = math.sqrt(total_diff_sq)
+
+    result: dict[str, Any] = {
+        "source": str(src_weights),
+        "output_dir": str(out_dir),
+        "output_weights": str(dst_weights),
+        "output_config": str(dst_config),
+        "source_status": src_status,
+        "lam": float(lam),
+        "seed": seed,
+        "rank": adapter.rank,
+        "effective_scale": adapter.scale,
+        "modules": len(adapter.pairs),
+        "tensors": len(tensors),
+        "dtypes": sorted({t.dtype for t in tensors}),
+        "source_sha256": sha256_file(src_weights),
+        "output_sha256": sha256_file(dst_weights),
+        "config_sha256": sha256_file(dst_config),
+        "orig_factor_frobenius": orig_norm,
+        "perturbed_factor_frobenius": out_norm,
+        "relative_l2_change": diff_norm / orig_norm if orig_norm > 0.0 else 0.0,
+    }
+    if compute_cosine:
+        out_checks: list[_Check] = []
+        dst_adapter = _inspect(out_dir.name, dst_weights, dst_config, None, adapter.rank, out_checks)
+        if dst_adapter is None:
+            raise ValueError("generated perturbed adapter failed post-write verification")
+        geom = _geometry(adapter, dst_adapter)
+        result["update_frobenius_norms"] = geom["frobenius_norms"]
+        result["global_cosine"] = geom["global_cosine"]
+        result["median_module_cosine"] = geom["median_module_cosine"]
+    return result
+
+
+def perturb_adapter_grid(
+    source: Path,
+    out_root: Path,
+    *,
+    lambdas: list[float],
+    seeds: list[int],
+    config_path: Path | None = None,
+    expected_rank: int | None = None,
+    merge_plan: Path | None = None,
+    overwrite: bool = False,
+    compute_cosine: bool = False,
+    strict: bool = False,
+) -> dict:
+    """Generate one perturbed adapter (directly into out_root) or a (lam, seed) sweep."""
+    if not lambdas or not seeds:
+        raise ValueError("supply at least one --lam and one --seed")
+    single = len(lambdas) == 1 and len(seeds) == 1
+    plan_items: list[tuple[float, int, Path]] = []
+    seen_dirs: set[Path] = set()
+    for lam in lambdas:
+        for seed in seeds:
+            target_dir = out_root if single else out_root / f"lam_{_format_lam_tag(lam)}_seed_{seed}"
+            resolved = target_dir.resolve()
+            if resolved in seen_dirs:
+                raise ValueError(f"duplicate or colliding (lam={lam}, seed={seed}) target directory: {target_dir}")
+            seen_dirs.add(resolved)
+            plan_items.append((lam, seed, target_dir))
+    runs = [
+        perturb_adapter(
+            source,
+            target_dir,
+            lam=lam,
+            seed=seed,
+            config_path=config_path,
+            expected_rank=expected_rank,
+            merge_plan=merge_plan,
+            overwrite=overwrite,
+            compute_cosine=compute_cosine,
+            strict=strict,
+        )
+        for lam, seed, target_dir in plan_items
+    ]
+    return {
+        "source": str(source),
+        "out_root": str(out_root),
+        "count": len(runs),
+        "lambdas": [float(x) for x in lambdas],
+        "seeds": list(seeds),
+        "runs": runs,
+    }
 
 
 def check_adapters(paths: list[Path], *, merge_plans: list[Path] | None = None,

@@ -3,7 +3,7 @@ name: tracevet
 description: >-
   Run TraceVet pre-flight dataset linting (TL001-TL007), deterministic scrubbing,
   local harness trace ingestion, verifier qualification (VQ001-VQ006), lint-gated
-  compilation, PEFT LoRA adapter checks (AD001-AD003), and SHA-256 project gating. Use before launching fine-tuning, RL,
+  compilation, PEFT LoRA adapter checks (AD001-AD003) and perturbation-basin sweeps, and SHA-256 project gating. Use before launching fine-tuning, RL,
   or eval sweeps, or whenever auditing agent trace datasets and LLM judges.
 ---
 
@@ -43,6 +43,9 @@ tracevet gate --check-only
 # 8. Check LoRA weights before loading or blending adapters
 tracevet adapter-check adapters/a --expected-rank 16 --merge-plan a.json --strict
 tracevet adapter-check adapters/a --compare adapters/b --json-out comparison.json
+
+# 9. Generate deterministic norm-matched perturbed LoRA copies for basin-width probes
+tracevet adapter-perturb adapters/a -o /tmp/a_sweep --lam 0.001 0.01 0.1 --seed 0 1 2 --json-out sweep.json
 ```
 
 ## Interpreting & Fixing Failures
