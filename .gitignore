@@ -8,3 +8,7 @@ build/
 .DS_Store
 audit_outputs/
 *.scrub-receipt.json
+npm/python/
+npm/README.md
+npm/LICENSE
+npm/*.tgz

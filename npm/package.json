@@ -1,0 +1,57 @@
+{
+  "name": "tracevet",
+  "version": "0.4.0",
+  "description": "Zero-dependency pre-flight trace linter, scrubber, harness ingester, verifier qualification, LoRA adapter checks, and SHA-256 project gate CLI.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Daniel Petro",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/WellDunDun/tracevet.git",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/WellDunDun/tracevet#readme",
+  "bugs": {
+    "url": "https://github.com/WellDunDun/tracevet/issues"
+  },
+  "keywords": [
+    "llm",
+    "agents",
+    "evals",
+    "traces",
+    "fine-tuning",
+    "rl",
+    "lora",
+    "verifier",
+    "data-quality",
+    "promptfoo"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "tracevet": "./bin/tracevet.js"
+  },
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    }
+  },
+  "files": [
+    "bin/",
+    "index.js",
+    "index.d.ts",
+    "python/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "sync": "node scripts/sync-python.mjs",
+    "prepack": "node scripts/sync-python.mjs",
+    "test": "node scripts/sync-python.mjs && node --test test.mjs"
+  },
+  "dependencies": {}
+}

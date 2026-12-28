@@ -25,6 +25,7 @@ Observability tools log your traces. Training and eval runners execute whatever 
 
 ```bash
 pip install tracevet   # or: uvx tracevet --help
+npx tracevet --help    # Node/TS wrapper bundling the exact same zero-dep Python stdlib engine (requires Python 3.10+)
 
 # 1. Pull real local agent traces (Claude Code + Codex) with path redaction
 tracevet ingest --harness auto --limit 50 -o local_traces.jsonl
@@ -65,13 +66,19 @@ tracevet gate
 tracevet gate --check-only
 ```
 
-### Runtime Python Guard (Training & Eval Scripts)
+### Runtime Guards (Python & Node/TypeScript)
 Drop two lines at the top of any training or benchmark launcher:
 
 ```python
 import tracevet
 
 tracevet.require_gate()  # raises RuntimeError unless all .tracevet.json receipts are fresh & passing
+```
+
+```ts
+import { requireGate } from "tracevet";
+
+requireGate(); // throws unless all .tracevet.json SHA-256 receipts are fresh & passing
 ```
 
 ### Coding Agent Skills (`tracevet` & `tracevet-setup`)

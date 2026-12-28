@@ -24,3 +24,26 @@ jobs:
         run: |
           tracevet --version
           tracevet qualify examples/sample_controls.json --emit-challenges > /dev/null
+
+  npm-wrapper:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Sync bundled Python sources & run Node tests
+        working-directory: npm
+        run: npm test
+      - name: Verify packed tarball install & CLI execution
+        working-directory: npm
+        run: |
+          TARBALL=$(npm pack --quiet | tail -n 1)
+          TMP=$(mktemp -d)
+          npm --prefix "$TMP" install --no-save "$PWD/$TARBALL"
+          "$TMP/node_modules/.bin/tracevet" --version
+          "$TMP/node_modules/.bin/tracevet" qualify "$PWD/../examples/sample_controls.json" --emit-challenges > /dev/null
+          rm -rf "$TMP" "$TARBALL"

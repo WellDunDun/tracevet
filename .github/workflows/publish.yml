@@ -1,16 +1,17 @@
-name: Publish to PyPI
+name: Publish to PyPI and npm
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   id-token: write
   contents: read
 
 jobs:
-  build-and-publish:
+  build-and-publish-pypi:
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -28,3 +29,42 @@ jobs:
           python -m build
       - name: Publish via PyPI Trusted Publishing
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
+  build-and-publish-npm:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Sync bundled Python sources & run Node tests
+        working-directory: npm
+        run: npm test
+      - name: Check if version is already published on npm
+        id: check
+        working-directory: npm
+        run: |
+          CURRENT=$(node -p "require('./package.json').version")
+          PUBLISHED=$(npm view tracevet version 2>/dev/null || echo "0.0.0")
+          if [ "$CURRENT" = "$PUBLISHED" ]; then
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
+      - name: Skip publish when already on npm
+        if: steps.check.outputs.should_publish == 'false'
+        run: echo "Skipping publish: tracevet@${{ steps.check.outputs.current }} already exists on npm."
+      - name: Publish via npm Trusted Publishing
+        if: steps.check.outputs.should_publish == 'true'
+        working-directory: npm
+        run: npm publish --access public
