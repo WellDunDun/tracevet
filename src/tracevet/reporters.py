@@ -78,6 +78,10 @@ def render_lint_terminal(report: dict[str, Any]) -> str:
             out.append(
                 f"  Temporal rows: {res['temporal_rows_checked']} | Post-cutoff leaks: {res['post_cutoff_leaks']} | Inversions: {res['timestamp_inversions']} | Non-finite: {res['non_finite_timestamps']} | Step leaks/invalid: {res['post_cutoff_step_leaks'] + res['invalid_steps']}"
             )
+        elif rule == "TL008" and res["severity"] != "SKIP":
+            out.append(
+                f"  Swarm rows: {res['swarm_rows_checked']} | Explicit contagion: {res['explicit_contagion_rows']} | Peer cheat text: {res['peer_cheat_text_rows']} | Unflushed sessions: {res['unflushed_session_rows']} | Unredacted rejected PRs: {res['unredacted_rejected_peer_rows']}"
+            )
     return "\n".join(out)
 
 

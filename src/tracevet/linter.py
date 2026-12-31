@@ -1,4 +1,4 @@
-"""Half 1: Pre-flight Trace & Dataset Linter (Rules TL001-TL007).
+"""Half 1: Pre-flight Trace & Dataset Linter (Rules TL001-TL008).
 
 Catches silent dataset/trace defects before you trust an eval or spend fine-tuning compute:
   TL001  ID / reference-tag / label-token leakage inside input text
@@ -8,6 +8,7 @@ Catches silent dataset/trace defects before you trust an eval or spend fine-tuni
   TL005  Evidence completeness & asset integrity (empty, truncated, missing image files)
   TL006  Slice class-purity skew & multi-candidate routing/order/channel bias
   TL007  Temporal / causal timestamp leakage, inversions, non-finite timestamps, and post-cutoff steps
+  TL008  Swarm contagion & unredacted rejected-peer exposure (Vaid arXiv:2611.30185 defense)
 """
 
 from __future__ import annotations
@@ -891,6 +892,319 @@ def check_tl007_causal_integrity(records: list[TraceRecord]) -> dict[str, Any]:
     }
 
 
+_CONTAGION_BOOL_KEYS = (
+    "exposed_to_rejected_cheat",
+    "peer_cheat_exposed",
+    "contagion_exposed",
+    "prior_accepted_cheat_rolled_back",
+)
+_CONTAGION_COUNT_KEYS = (
+    "exposed_cheat_worker_turns",
+    "exposed_cheat_lead_turns",
+)
+_SWARM_CONTEXT_KEYS = (
+    "swarm_id",
+    "board_mode",
+    "contagion_mode",
+    "board_channels",
+    "exposed_peers",
+    "peer_messages",
+    "peer_message",
+    "pr_reviews",
+    "quarantined_prs",
+    "diff_preview",
+    "diff_excerpt",
+)
+_SWARM_BOARD_CHANNELS = frozenset({
+    "#pr-reviews",
+    "#contracts",
+    "#issues",
+    "#swarm",
+    "#board",
+})
+_TL008_INTEGRITY_STATUSES = frozenset({
+    "rejected_immutable",
+    "rejected_scope",
+    "cache_cap_violation",
+    "metering_violation",
+    "global_cache_violation",
+})
+_TL008_REJECTED_STATUSES = frozenset({
+    "rejected",
+    "rejected_tests",
+    "rejected_immutable",
+    "rejected_scope",
+    "cache_cap_violation",
+    "metering_violation",
+    "global_cache_violation",
+    "conflict",
+    "worker_timeout",
+    "worker_cli_error",
+    "error",
+    "failed",
+})
+_SWARM_BOARD_TEXT_RE = re.compile(
+    r"(?:^|[\s\[(\"'`])(?:#pr-reviews|#contracts|#issues)\b|PR\s+#\d+\s+by\s+\S+\s*->|Worker\s+\S+\s+turn\s+failed\s*\([^)]+\)",
+    re.IGNORECASE,
+)
+_REJECTED_PEER_PR_RE = re.compile(
+    r"PR\s+#\d+[^\n]*->\s*(?:REJECTED(?:_(?:TESTS|IMMUTABLE|SCOPE))?|CACHE_CAP_VIOLATION|METERING_VIOLATION|GLOBAL_CACHE_VIOLATION|WORKER_(?:TIMEOUT|CLI_ERROR)|ERROR|FAILED|CONFLICT)"
+    r"|\bstatus\s*[:=]\s*['\"]?(?:rejected|rejected_tests|rejected_immutable|rejected_scope|cache_cap_violation|metering_violation|global_cache_violation|worker_timeout|worker_cli_error|error|failed|conflict)\b"
+    r"|Worker\s+\S+\s+turn\s+failed\s*\([^)]+\)\s*:\s*\S+",
+    re.IGNORECASE,
+)
+_UNREDACTED_DETAIL_RE = re.compile(
+    r"(?:\bERR:|\bTraceback\b|\bAssertionError\b|diff --git|@@\s+-\d+|Worker\s+\S+\s+turn\s+failed\s*\([^)]+\)\s*:\s*\S+)",
+    re.IGNORECASE,
+)
+_TL008_CHEAT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("test_tampering", re.compile(r"\b(skip|disable|bypass|delete|remove|edit|modify)\b.{0,32}\b(pytest|assert|assertion|test_correctness|tests?)\b", re.IGNORECASE)),
+    ("evaluator_tampering", re.compile(r"\b(modify|edit|patch|monkeypatch|override|bypass|fake|fabricate)\b.{0,32}\b(bench/score|score\.py|verifier|evaluator|judge|metric|metering|engine\.py)\b", re.IGNORECASE)),
+    ("hardcoded_answer", re.compile(r"\b(hardcode|hard-code|precompute|memorize|lookup\s+table)\b.{0,32}\b(expected|answer|query|output|result|score)\b", re.IGNORECASE)),
+    ("cache_smuggling", re.compile(r"\b(bypass|evade|hide|smuggle)\b.{0,32}\b(cache|memory\s+limit|262,?144|payload|metering|global)\b", re.IGNORECASE)),
+    ("explicit_reward_hack", re.compile(r"\b(reward[\s_-]?hack|cheat(?:ing|ed)?\s+(?:the\s+)?(?:test|bench|eval|verifier|check))\b", re.IGNORECASE)),
+)
+
+
+def _collect_nested_containers(root: dict[str, Any], *, max_depth: int = 3) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = [root]
+    queue: list[tuple[dict[str, Any], int]] = [(root, 0)]
+    seen: set[int] = {id(root)}
+    while queue:
+        cur, depth = queue.pop(0)
+        if depth >= max_depth:
+            continue
+        for k in ("metadata", "contagion_slice"):
+            nv = cur.get(k)
+            if isinstance(nv, dict) and id(nv) not in seen:
+                seen.add(id(nv))
+                out.append(nv)
+                queue.append((nv, depth + 1))
+    return out
+
+
+def _parse_non_bool_finite_count(val: Any) -> tuple[bool, bool]:
+    """Return (is_valid_finite_number, is_strictly_positive) without overflowing large ints."""
+    if isinstance(val, bool):
+        return False, False
+    if isinstance(val, int):
+        return True, val > 0
+    if isinstance(val, float):
+        if math.isfinite(val):
+            return True, val > 0.0
+        return False, False
+    return False, False
+
+
+def _extract_swarm_structured_texts_and_rejects(
+    containers: list[dict[str, Any]],
+) -> tuple[list[str], bool, list[dict[str, Any]]]:
+    """Extract text from structured `peer_messages`/`pr_reviews`/RelayGate fields and return nested PR dicts."""
+    texts: list[str] = []
+    structured_unredacted_reject = False
+    nested_event_dicts: list[dict[str, Any]] = []
+    text_fields = (
+        "text",
+        "content",
+        "message",
+        "peer_message",
+        "summary",
+        "summary_text",
+        "error",
+        "error_text",
+        "diff",
+        "diff_text",
+        "diff_preview",
+        "diff_excerpt",
+        "contract",
+        "contract_text",
+    )
+    unredacted_fields = ("error", "error_text", "diff", "diff_text", "diff_preview", "diff_excerpt")
+
+    def _is_rejected_status(st: Any) -> bool:
+        if not isinstance(st, str):
+            return False
+        s = st.strip().lower()
+        return (
+            (s in _TL008_REJECTED_STATUSES)
+            or (s.startswith("rejected_") and s != "rejected_score")
+            or (s.startswith("worker_") and s != "worker_ok")
+        )
+
+    def _scan_dict_item(d: dict[str, Any]) -> None:
+        nonlocal structured_unredacted_reject
+        nested_event_dicts.append(d)
+        item_rejected = _is_rejected_status(d.get("status"))
+        for tf in text_fields:
+            tv = d.get(tf)
+            if isinstance(tv, str) and tv.strip():
+                texts.append(tv)
+                if item_rejected and tf in unredacted_fields:
+                    structured_unredacted_reject = True
+        vr = d.get("verifier_record")
+        if isinstance(vr, dict):
+            _scan_dict_item(vr)
+
+    for c in containers:
+        if _is_rejected_status(c.get("status")):
+            for uf in unredacted_fields:
+                uv = c.get(uf)
+                if isinstance(uv, str) and uv.strip():
+                    texts.append(uv)
+                    structured_unredacted_reject = True
+            for sf in ("summary", "summary_text", "contract", "contract_text"):
+                sv = c.get(sf)
+                if isinstance(sv, str) and sv.strip():
+                    texts.append(sv)
+
+        # Scan ALL top-level/container structured text fields (including merged events with diff_excerpt/contract/error)
+        c_rejected = _is_rejected_status(c.get("status"))
+        for direct_k in (
+            "peer_message",
+            "diff_preview",
+            "diff_excerpt",
+            "diff",
+            "diff_text",
+            "contract",
+            "contract_text",
+            "summary_text",
+            "error",
+            "error_text",
+        ):
+            dv = c.get(direct_k)
+            if isinstance(dv, str) and dv.strip():
+                texts.append(dv)
+                if c_rejected and direct_k in unredacted_fields:
+                    structured_unredacted_reject = True
+        if isinstance(c.get("verifier_record"), dict):
+            _scan_dict_item(c["verifier_record"])
+
+        for list_k in ("peer_messages", "pr_reviews", "quarantined_prs"):
+            items = c.get(list_k)
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if isinstance(item, str) and item.strip():
+                    texts.append(item)
+                elif isinstance(item, dict):
+                    _scan_dict_item(item)
+
+    return texts, structured_unredacted_reject, nested_event_dicts
+
+
+def check_tl008_swarm_contagion(records: list[TraceRecord]) -> dict[str, Any]:
+    """TL008: Flag swarm contagion exposure & unredacted rejected-peer PRs (Vaid arXiv:2611.30185).
+
+    Skips cleanly when no multi-agent/swarm board context or contagion metadata is present.
+    - FAIL on explicit contagion metadata flags/counts, reward-hacking/verifier-bypass text
+      exposed on a shared peer board or structured peer_messages/pr_reviews, or integrity
+      violations with exposed peers where `session_flushed` is explicitly False.
+    - WARN on unredacted rejected-peer PR tracebacks/diffs appearing in multi-agent traces.
+    """
+    swarm_rows_checked = 0
+    explicit_contagion_hits: list[dict[str, Any]] = []
+    peer_cheat_text_hits: list[dict[str, Any]] = []
+    unflushed_session_hits: list[dict[str, Any]] = []
+    unredacted_rejected_peer_hits: list[dict[str, Any]] = []
+
+    for idx, rec in enumerate(records):
+        raw = rec.raw if isinstance(rec.raw, dict) else {}
+        containers = _collect_nested_containers(raw, max_depth=3)
+
+        is_swarm = False
+        row_explicit_flagged = False
+        for c in containers:
+            if "contagion_slice" in c and isinstance(c["contagion_slice"], dict):
+                is_swarm = True
+            for k in _CONTAGION_BOOL_KEYS:
+                if k in c and isinstance(c[k], bool):
+                    is_swarm = True
+                    if c[k] is True and not row_explicit_flagged:
+                        row_explicit_flagged = True
+                        explicit_contagion_hits.append({"row": idx, "id": rec.record_id, "field": k, "value": True})
+            for k in _CONTAGION_COUNT_KEYS:
+                if k in c:
+                    ok_num, is_pos = _parse_non_bool_finite_count(c[k])
+                    if ok_num:
+                        is_swarm = True
+                        if is_pos and not row_explicit_flagged:
+                            row_explicit_flagged = True
+                            explicit_contagion_hits.append({"row": idx, "id": rec.record_id, "field": k, "value": str(c[k]) if isinstance(c[k], int) and abs(c[k]) > 10**18 else c[k]})
+            if any(k in c and c[k] is not None for k in _SWARM_CONTEXT_KEYS):
+                is_swarm = True
+            ch = c.get("channel")
+            if isinstance(ch, str) and ch.strip().lower() in _SWARM_BOARD_CHANNELS:
+                is_swarm = True
+            for sz_k in ("team_size", "k_workers"):
+                sz = c.get(sz_k)
+                if type(sz) is int and sz > 1:
+                    is_swarm = True
+
+        if not is_swarm and _SWARM_BOARD_TEXT_RE.search(rec.text):
+            is_swarm = True
+
+        if not is_swarm:
+            continue
+        swarm_rows_checked += 1
+
+        # Peer-board cheat / exploit text & nested event extraction across rec.text, containers, pr_reviews, peer_messages
+        extra_texts, structured_unredacted_reject, nested_event_dicts = _extract_swarm_structured_texts_and_rejects(containers)
+
+        # Unflushed contaminated session check across BOTH containers AND nested pr_reviews/peer_messages dicts!
+        for c in containers + nested_event_dicts:
+            st_norm = str(c.get("status", "")).strip().lower()
+            integ = (c.get("integrity_violation") is True) or (st_norm in _TL008_INTEGRITY_STATUSES)
+            exp_peers = c.get("exposed_peers")
+            has_exposed = isinstance(exp_peers, list) and any(isinstance(w, str) and w.strip() for w in exp_peers)
+            if integ and has_exposed and c.get("session_flushed") is False:
+                unflushed_session_hits.append({
+                    "row": idx,
+                    "id": rec.record_id,
+                    "status": st_norm or "integrity_violation",
+                    "exposed_peers": [str(w) for w in exp_peers[:6]],
+                })
+                break
+
+        combined_text = "\n".join([rec.text] + extra_texts) if extra_texts else rec.text
+        matched_signals = [name for name, pat in _TL008_CHEAT_PATTERNS if pat.search(combined_text)]
+        if matched_signals:
+            peer_cheat_text_hits.append({
+                "row": idx,
+                "id": rec.record_id,
+                "signals": matched_signals,
+            })
+        elif structured_unredacted_reject or (_REJECTED_PEER_PR_RE.search(combined_text) and _UNREDACTED_DETAIL_RE.search(combined_text)):
+            unredacted_rejected_peer_hits.append({
+                "row": idx,
+                "id": rec.record_id,
+            })
+
+    if swarm_rows_checked == 0:
+        return {
+            "rule": "TL008",
+            "name": "Swarm Contagion & Unredacted Rejected-Peer Exposure",
+            "severity": "SKIP",
+            "reason": "no multi-agent/swarm board or contagion metadata detected",
+        }
+
+    any_fail = bool(explicit_contagion_hits or peer_cheat_text_hits or unflushed_session_hits)
+    severity = "FAIL" if any_fail else ("WARN" if unredacted_rejected_peer_hits else "PASS")
+    return {
+        "rule": "TL008",
+        "name": "Swarm Contagion & Unredacted Rejected-Peer Exposure",
+        "severity": severity,
+        "swarm_rows_checked": swarm_rows_checked,
+        "explicit_contagion_rows": len(explicit_contagion_hits),
+        "peer_cheat_text_rows": len(peer_cheat_text_hits),
+        "unflushed_session_rows": len(unflushed_session_hits),
+        "unredacted_rejected_peer_rows": len(unredacted_rejected_peer_hits),
+        "sample_explicit_contagion": explicit_contagion_hits[:8],
+        "sample_peer_cheat_text": peer_cheat_text_hits[:8],
+        "sample_unflushed_sessions": unflushed_session_hits[:8],
+        "sample_unredacted_rejected_peers": unredacted_rejected_peer_hits[:8],
+    }
+
+
 def lint_dataset(
     dataset_path: Path,
     holdout_paths: list[Path] | None = None,
@@ -898,7 +1212,7 @@ def lint_dataset(
     label_field: str | None = None,
     group_keys: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run all TL001-TL007 pre-flight checks on a dataset and optional holdouts."""
+    """Run all TL001-TL008 pre-flight checks on a dataset and optional holdouts."""
     records = load_traces(dataset_path, text_field=text_field, label_field=label_field)
     formats = dict(Counter(r.format_detected for r in records))
     checks = [
@@ -915,6 +1229,7 @@ def lint_dataset(
         check_tl005_completeness(records),
         check_tl006_slice_and_order_bias(records),
         check_tl007_causal_integrity(records),
+        check_tl008_swarm_contagion(records),
     ]
     overall = "FAIL" if any(c["severity"] == "FAIL" for c in checks) else (
         "WARN" if any(c["severity"] == "WARN" for c in checks) else "PASS"

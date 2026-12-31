@@ -45,7 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     # lint
-    p_lint = sub.add_parser("lint", help="Run TL001-TL007 pre-flight checks on a trace/eval/fine-tuning dataset")
+    p_lint = sub.add_parser("lint", help="Run TL001-TL008 pre-flight checks on a trace/eval/fine-tuning dataset")
     p_lint.add_argument("dataset", type=Path, help="Primary trace/dataset file (JSONL, JSON, OTLP)")
     p_lint.add_argument("--holdout", type=Path, nargs="*", default=[], help="Holdout/OOD files to check for contamination")
     p_lint.add_argument("--group-keys", nargs="*", default=None, help="Extra metadata keys to enforce as disjoint between train and holdouts (TL004)")

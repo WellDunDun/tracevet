@@ -142,6 +142,7 @@ Running `examples/qualify_bet_c_adapter.py` across 6 saved Tinker judge arms (`7
 | `TL005` | Evidence completeness & asset integrity (empty/tiny rows, truncation markers, missing image files) |
 | `TL006` | Slice class-purity skew and multi-candidate routing/position/channel bias |
 | `TL007` | Temporal / causal timestamp integrity (post-cutoff async `res_ts > cutoff_ts` leaks, unconditional `res_ts < call_ts` inversions, non-finite timestamps, invalid/fractional steps, and post-cutoff standalone `[Step N]` headers) |
+| `TL008` | Swarm contagion & unredacted rejected-peer exposure (`arXiv:2611.30185` defense: flags explicit peer-cheat exposure metadata, reward-hacking/verifier-tampering text on shared peer boards, unflushed contaminated sessions, and warns on unredacted rejected-PR tracebacks/diffs) |
 
 ### Verifier Qualification (`tracevet qualify`)
 | Rule | Check |

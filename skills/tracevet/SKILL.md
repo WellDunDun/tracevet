@@ -1,7 +1,7 @@
 ---
 name: tracevet
 description: >-
-  Run TraceVet pre-flight dataset linting (TL001-TL007), deterministic scrubbing,
+  Run TraceVet pre-flight dataset linting (TL001-TL008), deterministic scrubbing,
   local harness trace ingestion, verifier qualification (VQ001-VQ006), lint-gated
   compilation, PEFT LoRA adapter checks (AD001-AD003) and perturbation-basin sweeps, and SHA-256 project gating. Use before launching fine-tuning, RL,
   or eval sweeps, or whenever auditing agent trace datasets and LLM judges.
@@ -14,7 +14,7 @@ Use `tracevet` **before** launching training/RL runs or trusting eval/judge scor
 ## Core Commands
 
 ```bash
-# 1. Lint a dataset against holdouts (TL001-TL007, including lineage keys & causal timestamps)
+# 1. Lint a dataset against holdouts (TL001-TL008, including lineage keys, causal timestamps & swarm contagion)
 tracevet lint train.jsonl --holdout dev.jsonl ood.jsonl --strict
 tracevet lint train.jsonl --holdout dev.jsonl --group-keys experiment_id lineage_id
 
@@ -59,6 +59,7 @@ tracevet adapter-perturb adapters/a -o /tmp/a_sweep --lam 0.001 0.01 0.1 --seed 
 | `TL005` | Empty/tiny rows, truncation markers, or missing image files | Fix data pipeline and regenerate truncated rows |
 | `TL006` | Slice class-purity skew (`>=85%`) or candidate position bias | Rebalance slices and randomize option/candidate ordering |
 | `TL007` | Temporal/causal leakage (`res_ts > cutoff_ts`), `res_ts < call_ts` inversions, non-finite timestamps, or post-cutoff `[Step N]` headers | Filter async outputs strictly by completion timestamp (`res_ts <= cutoff_ts`) and reject inverted/non-finite timestamps |
+| `TL008` | Swarm contagion exposure (`arXiv:2611.30185`): rejected-peer cheat text, explicit contagion metadata, unflushed contaminated sessions, or unredacted rejected-PR tracebacks on shared boards | Quarantine rejected/cheating PR diffs before peer broadcast (`PRQuarantineHook`), route full logs only to read-only verifiers, and rotate `--resume` sessions after exposure |
 | `VQ001` | Control suite missing one of the 5 required control classes | Add missing `known_good`, `known_failure`, `boundary`, `adversarial`, or `incomplete` controls |
 | `VQ002` | Bad or adversarial work accepted (false credit) | Tighten verifier logic / judge rubric until false-credit rate is `0%` |
 | `VQ003` | Incomplete-evidence trace accepted instead of `unobserved` | Enforce explicit abstention (`unobserved`) when required evidence is missing |
